@@ -96,7 +96,7 @@ None of this happens when auto-hide is on or when an app is full screen on that 
 
 ## Settings and displays
 
-Click the four-squares icon in the menu bar to open settings, undo a layout change, change the Dock position or quit. Right-clicking an empty part of the bar shows the same menu with Add Widget on top. The settings window has four pages (Dock, Groups, Widgets, General); the main options are:
+Click the four-squares icon in the menu bar to open settings, undo a layout change, change the Dock position, open About or quit. Right-clicking an empty part of the bar shows the same menu with Add Widget on top. The settings window has four pages (Dock, Groups, Widgets, General); the main options are:
 
 - Undo layout change: in the menu; one step only, and changing settings such as position or icon size also counts as a step
 - Position: bottom, left, right
@@ -105,6 +105,8 @@ Click the four-squares icon in the menu bar to open settings, undo a layout chan
 - Show recent apps: up to 3; turn it off and unpinned apps disappear from the bar when they quit
 - Size and hover magnification: two sliders, and the bar follows while you drag. Size is how big icons normally are; Hover Magnification is how big an icon grows when the pointer rests on it. All the way left turns magnification off, and it also changes the Magnification setting in System Settings
 - Open at login (登录时打开): start DockApex when you log in
+- Check for updates (检查更新): at the bottom of the General page. DockApex also checks at launch and once a day; when a new version is out you get a notification and a Download New Version (下载新版本) item in the menu. It only opens the download page and never installs anything by itself
+- Project page (项目主页): at the bottom of the General page, opens the project on GitHub. About DockApex (关于 DockApex) in the menu shows the same link along with the version and author
 
 ## Keyboard and accessibility
 

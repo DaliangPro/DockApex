@@ -437,6 +437,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log.record("独立应用栏启动；布局 \(store.configuration.items.count) 个入口；\(store.configuration.groups.count) 个分组")
             if let message = LoginItemService.registerOnFirstLaunch() { log.record(message) }
             LoginItemService.refresh()
+            UpdateChecker.shared.onChange = { [weak self] release in
+                if let release { self?.log.record("有新版本 \(release.version)") }
+            }
+            UpdateChecker.shared.start()
             runtimeTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -2295,6 +2299,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func settingsMenu() -> NSMenu {
         let menu = StatusMenu.make(position: store?.configuration.position,
+            newVersion: UpdateChecker.shared.available?.version, download: { UpdateChecker.shared.openPage() },
             settings: { [weak self] in self?.showSettings() },
             undo: { [weak self] in
                 guard let self else { return }
@@ -2307,7 +2312,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, self.store.configuration.position != value else { return }
                 var next = self.store.configuration; next.position = value
                 self.panel.hide(); self.apply(next, message: "应用栏位置已更新。")
-            }, quit: { [weak self] in self?.quit() })
+            }, about: { AboutPanel.show() }, quit: { [weak self] in self?.quit() })
         menu.delegate = self
         return menu
     }

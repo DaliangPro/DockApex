@@ -750,6 +750,7 @@ private struct GroupAppCell: View {
 
 private struct GeneralSettingsPage: View {
     @ObservedObject var model: SettingsModel
+    @ObservedObject private var updates = UpdateChecker.shared
 
     var body: some View {
         SettingsBox {
@@ -771,15 +772,28 @@ private struct GeneralSettingsPage: View {
         }
         SettingsBox {
             HStack(spacing: 12) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().interpolation(.high).frame(width: 40, height: 40)
-                VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
                     Text("DockApex").font(SettingsStyle.body)
-                    Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")　作者 Daliang").font(SettingsStyle.note).foregroundStyle(.secondary)
+                    Text(updates.current).font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                CapsuleTextButton(title: "GitHub") { NSWorkspace.shared.open(URL(string: "https://github.com/DaliangPro/DockApex")!) }
-            }.padding(.horizontal, SettingsStyle.inset).frame(height: 54)
+                switch updates.state {
+                case .current where updates.available == nil: Text("已是最新").font(.system(size: 12)).foregroundStyle(.secondary)
+                case .failed where updates.available == nil: Text("没连上，稍后再试").font(.system(size: 12)).foregroundStyle(.secondary)
+                default: EmptyView()
+                }
+                if updates.state == .checking { ProgressView().controlSize(.small) }
+                else if let release = updates.available { CapsuleTextButton(title: "下载 \(release.version)") { updates.openPage() } }
+                else { CapsuleTextButton(title: "检查更新") { updates.check(manual: true) } }
+            }.padding(.horizontal, SettingsStyle.inset).frame(height: 40)
         }
+        // 留白处居中：GitHub 标志和主页，与 ProNotch 同样的尺寸和间距。
+        VStack(spacing: 14) {
+            if let mark = AboutPanel.gitHubMark {
+                Image(nsImage: mark).resizable().interpolation(.high).frame(width: 56, height: 56).foregroundStyle(SettingsStyle.navOff).accessibilityHidden(true)
+            }
+            CapsuleTextButton(title: "项目主页") { AboutPanel.openHomepage() }
+        }.frame(maxWidth: .infinity).padding(.top, 36)
         // 在系统设置里开了权限，这里跟着变，不用重开窗口。
         .task { while !Task.isCancelled { model.refreshAccess(); try? await Task.sleep(for: .seconds(2)) } }
     }

@@ -166,12 +166,13 @@ Turn these on in System Settings › Privacy & Security. Without them, the relat
 ### 4. Quit, update and uninstall
 
 - **Quit**: click the four-squares icon in the menu bar, or right-click an empty part of the bar, and choose Quit (退出). The system Dock is restored on quit.
-- **Update**: download the new DMG, quit DockApex, then drag the new version into Applications to replace the old one. Your folders, settings and granted permissions are kept.
+- **Update**: when a new version is out you get a notification, and the menu gains a Download New Version (下载新版本) item that opens the download page; you can also click Check for Updates (检查更新) on the General page in settings. Download the new DMG, quit DockApex, then drag the new version into Applications to replace the old one. Your folders, settings and granted permissions are kept.
 - **Uninstall**: quit it, then drag “DockApex” from Applications to the Trash. Folders and settings live in `~/Library/Application Support/DockApex` and preferences in `~/Library/Preferences/io.daliang.dockfolders.plist`; delete those too if you no longer need them. Remove the login item in System Settings › General › Login Items.
 
 ## Privacy
 
-- Folders, pinned order and preferences stay on your Mac. Apart from the Weather widget and the command lines that AI Usage runs, the app doesn't go online (settings has a button that opens the GitHub page).
+- Folders, pinned order and preferences stay on your Mac. The app goes online for three things only: update checks, the Weather widget and the AI Usage widget.
+- **Update checks**: at launch and once a day after that, it asks GitHub for the latest version number, or jsDelivr if GitHub can't be reached. No personal information is attached, and nothing is downloaded automatically.
 - **Weather**: with Weather on the bar, it asks Open-Meteo for the weather, sending a location rounded to about 10 km; when you search for a city, the name you type goes to Open-Meteo and Apple's place-name service; when you use your current location, Apple's service looks up the city name. Without the widget, no weather is fetched.
 - **AI usage**: with AI Usage on the bar, it runs the Claude, Codex and Antigravity command lines every 15 minutes to ask for usage and reads the Grok command line's log; the plan name also comes from Claude's command line. It doesn't read your login credentials, and results aren't saved to disk.
 - The data folder also holds an activity log (recording things like the names of apps you opened or switched to and folder names; it rolls over at about 5 MB and keeps 3 files) and a daily layout backup (7 kept), all local.
