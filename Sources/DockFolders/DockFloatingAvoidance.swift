@@ -7,25 +7,45 @@ import ApplicationServices
 /// 伸进应用栏的小浮窗用辅助功能整体挪开一个占位厚度（保留它原本离边的间距）。
 /// 不动：本应用与苹果系统进程的窗口、辅助功能里不是窗口或不让挪的、按着鼠标时（可能正在拖它）、
 /// 真实位置尺寸与屏上边框对不上的（最小化或恢复的神灯动画中，屏上边框是贴着底边的小框）。
-/// 挪开后 1.5 秒内又被挪回来算一次较劲，两次后放手，直到这个窗口关掉或被收起再出现。
+/// 挪开后 1.5 秒内又回到被挪走前的原位置算一次较劲，两次后放手，直到这个窗口关掉或被收起再出现；
+/// 跟着光标换到新位置再伸进来不算较劲，继续按新位置挪开。
 final class DockFloatingAvoidance: @unchecked Sendable {
     struct Report: Sendable { var moved = 0; var released = 0; var lastApp = "" }
     private enum MoveResult { case moved, failed, animating }
 
+    fileprivate struct SendableAXElement: @unchecked Sendable {
+        let raw: AXUIElement
+    }
+
     private struct Tracked {
         var movedAt: TimeInterval?
+        /// 被我们挪走前的原位置；回到这里才算较劲，换到新位置伸进栏要再挪。
+        var movedFrom: CGRect?
         var fights = 0
         var failures = 0
         var released = false
         /// 上次真实位置尺寸对不上时的屏上边框。
         var mismatch: CGRect?
+        /// 高层级覆盖窗若本身不可移动（如录屏边框），记下静止外框以免空问；外框一变或重现即重新尝试。
+        var unmovableFrame: CGRect?
     }
 
-    private let queue = DispatchQueue(label: "io.daliang.dockfolders.floating-avoidance", qos: .utility)
+    private let queue = DispatchQueue(label: "io.daliang.dockfolders.floating-avoidance", qos: .userInteractive)
     private var timer: DispatchSourceTimer?
     private var zones: [DockWorkAreaZone] = []
+    private var allScreenFrames: [CGRect] = []
+    private var nativeReservedDisplayUUID: String?
+    private var nativeSettledAfter: Date?
     private var tracked: [CGWindowID: Tracked] = [:]
-    private var bundleIDs: [pid_t: String] = [:]
+    private var onScreenWindows = Set<CGWindowID>()
+    private var highLayerWindows = Set<CGWindowID>()
+    private var elementCache: [CGWindowID: AXUIElement] = [:]
+    private var elementOwner: [CGWindowID: pid_t] = [:]
+    private var systemCache: [pid_t: Bool] = [:]
+    private var inputMethodCache: [pid_t: Bool] = [:]
+    private var nonRegularCache: [pid_t: Bool] = [:]
+    private var launchDateCache: [pid_t: Date] = [:]
+    private let ownBundlePath = Bundle.main.bundleURL.path
     /// 统计单独加锁：主线程写诊断时直接读，不等后台扫描（扫描里的辅助功能调用可能要几百毫秒）。
     private let reportLock = NSLock()
     private var report = Report()
@@ -38,15 +58,14 @@ final class DockFloatingAvoidance: @unchecked Sendable {
     private var observers: [pid_t: AXObserver] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
     private var scanQueued = false
+    private var nudgeQueued = false
+    private var burstUntil: TimeInterval = 0
+    private var isFastTimer = false
+    private let eventLock = NSLock()
+    private var pendingEventPIDs = Set<pid_t>()
     private var forwardQueued = false
-    /// 应用栏在动时把扫描往后推：取窗口列表要先等 WindowServer 处理完本应用刚提交的界面改动，等的时候一直占着
-    /// 窗口服务连接锁，主线程下一次提交界面只能干等（10-25 卡顿栈：拖设置菜单滑块时主线程卡 0.51 秒，占锁的正是这里）。
-    /// 悬停期间一直推，刷新应用栏后推 0.5 秒；伸进应用栏的浮窗因此最多晚半秒挪开。
-    private let holdLock = NSLock()
-    private var heldWhileHovering = false
-    private var heldUntil: TimeInterval = 0
-    /// 窗口事件同时转给大窗口避让（在主线程调用，最多每 30 毫秒一次），不必等窗口缓存刷新。
-    var onWindowEvent: (@MainActor () -> Void)?
+    /// 窗口事件同时把触发事件的进程号转给大窗口避让（在主线程调用，零延迟合并），优先第一眼扫描该进程。
+    var onWindowEvent: (@MainActor (Set<pid_t>) -> Void)?
 
     init(onMove: @escaping @Sendable (String, CGFloat) -> Void) { self.onMove = onMove }
 
@@ -78,10 +97,13 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         })
     }
 
-    /// 第三方的普通与辅助程序（语音条等多属后者）；本应用与苹果系统进程不监听。
+    /// 全部普通窗口应用（含访达、备忘录、Safari 等苹果自带应用）及第三方辅助进程均监听窗口事件；
+    /// 苹果后台守护进程、输入法进程（候选框需紧贴光标悬浮在屏蔽层，语音胶囊已走原生 visibleFrame 同步）与本应用自身不监听。
     private func watch(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
-        guard pid != ownPID, app.activationPolicy != .prohibited, app.bundleIdentifier?.hasPrefix("com.apple.") != true,
+        let isRegularApp = app.activationPolicy == .regular
+        guard pid != ownPID,
+              isRegularApp || (!Self.isSystemApplication(app, ownBundlePath: ownBundlePath) && !Self.isInputMethodApplication(app)),
               let loop = observerLoop else { return }
         CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             guard let self, self.observers[pid] == nil else { return }
@@ -90,7 +112,8 @@ final class DockFloatingAvoidance: @unchecked Sendable {
             let element = AXUIElementCreateApplication(pid)
             let context = Unmanaged.passUnretained(self).toOpaque()
             var registered = 0
-            for name in [kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification] {
+            for name in [kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
+                         kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXCreatedNotification] {
                 if AXObserverAddNotification(observer, element, name as CFString, context) == .success { registered += 1 }
             }
             guard registered > 0 else { return }
@@ -101,6 +124,19 @@ final class DockFloatingAvoidance: @unchecked Sendable {
     }
 
     private func unwatch(_ pid: pid_t) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.systemCache.removeValue(forKey: pid)
+            self.inputMethodCache.removeValue(forKey: pid)
+            self.nonRegularCache.removeValue(forKey: pid)
+            self.launchDateCache.removeValue(forKey: pid)
+            for (wid, owner) in self.elementOwner where owner == pid {
+                self.elementCache.removeValue(forKey: wid)
+                self.elementOwner.removeValue(forKey: wid)
+                self.onScreenWindows.remove(wid)
+                self.highLayerWindows.remove(wid)
+            }
+        }
         guard let loop = observerLoop else { return }
         CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             guard let observer = self?.observers.removeValue(forKey: pid) else { return }
@@ -109,139 +145,391 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         CFRunLoopWakeUp(loop)
     }
 
-    /// 窗口事件：合并成一次立即检查。
-    fileprivate func windowEvent() {
+    /// 窗口事件：对输入法/辅助浮窗直接零周转上抬，并安排完整扫描与大窗口让位。
+    fileprivate func windowEvent(pid: pid_t, element: SendableAXElement?) {
+        let shouldForward: Bool = eventLock.withLock {
+            if pid > 0 { pendingEventPIDs.insert(pid) }
+            guard !forwardQueued else { return false }
+            forwardQueued = true
+            return true
+        }
+        if shouldForward {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let pids: Set<pid_t> = self.eventLock.withLock {
+                    let captured = self.pendingEventPIDs
+                    self.pendingEventPIDs.removeAll()
+                    self.forwardQueued = false
+                    return captured
+                }
+                MainActor.assumeIsolated { self.onWindowEvent?(pids) }
+            }
+        }
         queue.async { [self] in
+            if let element, pid > 0, pid != ownPID {
+                fastLiftObservedElement(element, pid: pid)
+            }
+            activateBurstWindow()
             if !scanQueued {
                 scanQueued = true
-                queue.async { [self] in scanQueued = false; scan() }
+                queue.async { [self] in
+                    scanQueued = false
+                    scan()
+                }
             }
-            guard !forwardQueued else { return }
-            forwardQueued = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [self] in
-                queue.async { [self] in forwardQueued = false }
-                MainActor.assumeIsolated { onWindowEvent?() }
+        }
+    }
+
+    /// 修饰键或快捷键触发语音胶囊（常驻单例 orderFrontRegardless 未必发窗口创建通知）时，在首帧附近快速补扫并短暂提频。
+    func nudgeSoon() {
+        queue.async { [self] in
+            guard !zones.isEmpty else { return }
+            activateBurstWindow()
+            guard !nudgeQueued else { return }
+            nudgeQueued = true
+            queue.asyncAfter(deadline: .now() + 0.018) { [self] in
+                scan()
+                queue.asyncAfter(deadline: .now() + 0.048) { [self] in
+                    nudgeQueued = false
+                    scan()
+                }
             }
         }
     }
 
     var summary: Report { reportLock.withLock { report } }
 
-    func holdScans(for seconds: TimeInterval) {
-        let until = ProcessInfo.processInfo.systemUptime + seconds
-        holdLock.withLock { heldUntil = max(heldUntil, until) }
-    }
-
-    /// 指针在应用栏上（悬停放大一直在提交界面）时暂停扫描，离开后再等 0.5 秒放大收回。
-    func setHeldWhileHovering(_ held: Bool) {
-        holdLock.withLock { heldWhileHovering = held }
-        if !held { holdScans(for: 0.5) }
-    }
-
-    /// 还要等多久才能扫；nil 表示现在就能扫。
-    private var holdRemaining: TimeInterval? {
-        holdLock.withLock {
-            if heldWhileHovering { return 0.3 }
-            let remaining = heldUntil - ProcessInfo.processInfo.systemUptime
-            return remaining > 0 ? remaining : nil
-        }
-    }
-
-    /// 占位区为空即停止扫描。
-    func update(zones: [DockWorkAreaZone]) {
+    /// 占位区为空即停止扫描。常态以 600ms 低频兜底（空闲近乎 0% CPU），按键/修饰键/窗口事件触发后短暂切 65ms 突发帧率。
+    func update(zones: [DockWorkAreaZone], allScreenFrames: [CGRect] = [],
+                nativeReservedDisplayUUID: String? = nil, nativeSettledAfter: Date? = nil) {
         queue.async { [self] in
             self.zones = zones
-            if zones.isEmpty { timer?.cancel(); timer = nil; return }
-            guard timer == nil else { return }
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + 0.5, repeating: .milliseconds(500), leeway: .milliseconds(100))
-            timer.setEventHandler { [weak self] in self?.scan() }
-            timer.resume()
-            self.timer = timer
+            self.allScreenFrames = allScreenFrames
+            self.nativeReservedDisplayUUID = nativeReservedDisplayUUID
+            self.nativeSettledAfter = nativeSettledAfter
+            if zones.isEmpty {
+                timer?.cancel(); timer = nil; isFastTimer = false; burstUntil = 0
+                return
+            }
+            if timer == nil {
+                scheduleFallbackTimer(fast: false)
+            }
+            scan()
         }
+    }
+
+    private func activateBurstWindow(duration: TimeInterval = 1.4) {
+        guard !zones.isEmpty else { return }
+        burstUntil = max(burstUntil, ProcessInfo.processInfo.systemUptime + duration)
+        if !isFastTimer {
+            scheduleFallbackTimer(fast: true)
+        }
+    }
+
+    private func scheduleFallbackTimer(fast: Bool) {
+        timer?.cancel()
+        isFastTimer = fast
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        let interval: DispatchTimeInterval = fast ? .milliseconds(65) : .milliseconds(600)
+        let leeway: DispatchTimeInterval = fast ? .milliseconds(10) : .milliseconds(80)
+        source.schedule(deadline: .now() + interval, repeating: interval, leeway: leeway)
+        source.setEventHandler { [weak self] in self?.scan() }
+        source.resume()
+        timer = source
     }
 
     func stop() { update(zones: []) }
 
-    private func scan() {
-        if let wait = holdRemaining {
-            if !scanQueued {
-                scanQueued = true
-                queue.asyncAfter(deadline: .now() + wait) { [self] in scanQueued = false; scan() }
+    /// 辅助功能回调直接交来的已上屏浮窗元素：仅对已确认在屏上的辅助浮窗直接挪开，避免触碰隐藏在 (0, 0) 的离屏宿主窗口。
+    private func fastLiftObservedElement(_ wrapped: SendableAXElement, pid: pid_t) {
+        guard !zones.isEmpty, AXIsProcessTrusted(), !isSystem(pid), !isInputMethod(pid) else { return }
+        let element = wrapped.raw
+        guard let wid = Self.windowNumber(element),
+              onScreenWindows.contains(wid),
+              isNonRegular(pid) || highLayerWindows.contains(wid) else { return }
+        AXUIElementSetMessagingTimeout(element, 0.08)
+        guard Self.hasAllowedWindowRole(element), !Self.isMinimized(element) else { return }
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        guard let position = Self.position(element), let size = Self.size(element) else { return }
+        let actual = CGRect(x: position.x, y: primaryHeight - position.y - size.height, width: size.width, height: size.height)
+        guard !alreadyHonorsNativeReservation(pid: pid, frame: actual),
+              !Self.isUserDragging(near: actual, primaryHeight: primaryHeight),
+              let target = DockWorkAreaGeometry.floatingAdjustment(actual, zones: zones, allScreenFrames: allScreenFrames) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var state = tracked[wid] ?? Tracked()
+        if DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: state.movedFrom, movedAt: state.movedAt, current: actual, now: now) {
+            state.fights += 1
+            if state.fights >= 20, let movedAt = state.movedAt, now - movedAt < 0.03 {
+                tracked[wid] = state
+                return
             }
-            return
         }
-        guard !zones.isEmpty, AXIsProcessTrusted(),
-              CGEventSource.buttonState(.combinedSessionState, button: .left) == false,
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+        var settable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(element, kAXPositionAttribute as CFString, &settable) == .success,
+              settable.boolValue else { return }
+        var point = CGPoint(x: target.x, y: primaryHeight - target.y - actual.height)
+        guard let value = AXValueCreate(.cgPoint, &point),
+              AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success else { return }
+        elementCache[wid] = element
+        elementOwner[wid] = pid
+        state.movedAt = now
+        state.movedFrom = actual
+        state.failures = 0
+        state.mismatch = nil
+        state.unmovableFrame = nil
+        tracked[wid] = state
+        recordMoved(pid: pid, distance: max(abs(target.y - actual.minY), abs(target.x - actual.minX)))
+    }
+
+    private func scan() {
+        guard !zones.isEmpty, AXIsProcessTrusted() else { return }
+        // 窗口列表向子进程现要（见 WindowFeed）：在本进程读会占住窗口服务连接锁，让主线程提交界面干等。
+        let list = WindowListFeed.shared.windows()
         let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
         let now = ProcessInfo.processInfo.systemUptime
         var seen = Set<CGWindowID>()
+        var needsFastRetry = false
         for info in list {
-            guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != ownPID,
-                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer >= 0, layer < 1000,
-                  (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.01,
-                  let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"] else { continue }
+            let number = info.number, pid = info.owner
+            // 输入法候选框与语音胶囊（如微信输入法 asrWindowLevel = 2147483629）常在屏蔽层以上，不设 1000 层级上限。
+            guard pid != ownPID, info.layer >= 0, info.alpha > 0.01 else { continue }
             seen.insert(number)
-            let frame = CGRect(x: x, y: primaryHeight - y - height, width: width, height: height)
-            guard let target = DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones), !isSystem(pid) else { continue }
-            var state = tracked[number] ?? Tracked()
-            guard !state.released else { continue }
-            if let movedAt = state.movedAt, now - movedAt < 1.5 {
-                state.fights += 1
-                if state.fights >= 2 { state.released = true; reportLock.withLock { report.released += 1 }; tracked[number] = state; continue }
+            let isHighLayer = info.layer > 0
+            if isHighLayer { highLayerWindows.insert(number) } else { highLayerWindows.remove(number) }
+            let frame = CGRect(x: info.bounds.minX, y: primaryHeight - info.bounds.maxY, width: info.bounds.width, height: info.bounds.height)
+            guard !isSystem(pid), !isInputMethod(pid) else { continue }
+            guard let target = DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames) else {
+                if var settled = tracked[number], let movedAt = settled.movedAt, now - movedAt >= 0.35, settled.fights > 0 {
+                    settled.fights = 0
+                    tracked[number] = settled
+                }
+                continue
             }
-            let result = move(pid: pid, window: number, frame: frame, to: target, primaryHeight: primaryHeight)
-            // 动画中的边框不是窗口真实位置，按它算出的新位置会把窗口挪错；这次不动，也不算失败。
-            // 边框停着不动却仍对不上的不是动画，按失败计。
-            if result == .animating, state.mismatch != frame { state.mismatch = frame; tracked[number] = state; continue }
-            // 找不到对应窗口或不让挪：刚出现时可能还没就绪，连续三次不行就放手，免得每 0.5 秒白问一次。
+            guard !alreadyHonorsNativeReservation(pid: pid, frame: frame),
+                  !Self.isUserDragging(near: frame, primaryHeight: primaryHeight) else { continue }
+            var state = tracked[number] ?? Tracked()
+            if !isHighLayer, state.released { continue }
+            if let unmovable = state.unmovableFrame {
+                if DockWorkAreaGeometry.approximatelyEqual(unmovable, frame, tolerance: 2) { continue }
+                state.unmovableFrame = nil
+                state.failures = 0
+            }
+            if DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: state.movedFrom, movedAt: state.movedAt, current: frame, now: now) {
+                state.fights += 1
+                if !isHighLayer, state.fights >= 4 {
+                    state.released = true
+                    reportLock.withLock { report.released += 1 }
+                    tracked[number] = state
+                    continue
+                }
+                // 输入法语音胶囊在识别/波纹/单行展开等状态切换时会反复按旧缓存的 0 点底边重摆：绝不永久放手，
+                // 仅在极端高频死循环（>=20 次）时限制到约 33Hz，既不盖住应用栏也不占 CPU。
+                if isHighLayer, state.fights >= 20, let movedAt = state.movedAt, now - movedAt < 0.03 {
+                    tracked[number] = state
+                    needsFastRetry = true
+                    continue
+                }
+            }
+            let result = move(pid: pid, window: number, frame: frame, to: target, primaryHeight: primaryHeight, isHighLayer: isHighLayer)
+            // 普通窗口（layer == 0）最小化或恢复动画中边框与 AX 真实尺寸对不上，80ms 后复查。
+            if result == .animating, state.mismatch != frame {
+                state.mismatch = frame; tracked[number] = state; needsFastRetry = true; continue
+            }
             guard result == .moved else {
                 state.failures += 1
-                if state.failures >= 3 { state.released = true; reportLock.withLock { report.released += 1 } }
+                if isHighLayer {
+                    if state.failures <= 3 {
+                        needsFastRetry = true
+                    } else if state.failures >= 5 {
+                        state.unmovableFrame = frame
+                    }
+                } else if state.failures >= 4 {
+                    state.released = true
+                    reportLock.withLock { report.released += 1 }
+                }
                 tracked[number] = state
                 continue
             }
             state.movedAt = now
+            state.movedFrom = frame
+            state.failures = 0
+            state.mismatch = nil
+            state.unmovableFrame = nil
             tracked[number] = state
-            let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)"
-            reportLock.withLock { report.moved += 1; report.lastApp = name }
-            onMove(name, max(abs(target.y - frame.minY), abs(target.x - frame.minX)))
+            recordMoved(pid: pid, distance: max(abs(target.y - frame.minY), abs(target.x - frame.minX)))
         }
         // 收起或关掉的窗口重新出现时从头算。
+        onScreenWindows = seen
         tracked = tracked.filter { seen.contains($0.key) }
+        highLayerWindows = highLayerWindows.filter { seen.contains($0) }
+        for wid in Array(elementCache.keys) where !seen.contains(wid) {
+            elementCache.removeValue(forKey: wid)
+            elementOwner.removeValue(forKey: wid)
+        }
+        if needsFastRetry {
+            activateBurstWindow(duration: 0.8)
+            if !scanQueued {
+                scanQueued = true
+                queue.asyncAfter(deadline: .now() + 0.05) { [self] in scanQueued = false; scan() }
+            }
+        } else if isFastTimer, now >= burstUntil, !zones.isEmpty {
+            scheduleFallbackTimer(fast: false)
+        }
+    }
+
+    private func recordMoved(pid: pid_t, distance: CGFloat) {
+        guard distance >= 0.5 else { return }
+        let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)"
+        reportLock.withLock { report.moved += 1; report.lastApp = name }
+        onMove(name, distance)
+    }
+
+    private static func isSystemApplication(_ app: NSRunningApplication?, ownBundlePath: String) -> Bool {
+        guard let app else { return true }
+        if app.bundleIdentifier?.hasPrefix("com.apple.") == true { return true }
+        if let path = (app.bundleURL ?? app.executableURL)?.path,
+           path.hasPrefix("/System/") || path.hasPrefix("/usr/") || path.hasPrefix(ownBundlePath) {
+            return true
+        }
+        return false
+    }
+
+    private static func isInputMethodApplication(_ app: NSRunningApplication?) -> Bool {
+        guard let app, app.activationPolicy != .regular else { return false }
+        if app.bundleIdentifier?.contains(".inputmethod.") == true { return true }
+        if let rawPath = (app.bundleURL ?? app.executableURL)?.standardizedFileURL.path {
+            if rawPath.hasPrefix("/Library/Input Methods/")
+                || rawPath.hasPrefix("/System/Library/Input Methods/")
+                || rawPath.hasPrefix(NSHomeDirectory() + "/Library/Input Methods/") {
+                return true
+            }
+        }
+        return false
     }
 
     private func isSystem(_ pid: pid_t) -> Bool {
-        if bundleIDs[pid] == nil { bundleIDs[pid] = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "" }
-        if bundleIDs.count > 512 { bundleIDs.removeAll() }
-        return bundleIDs[pid]?.hasPrefix("com.apple.") == true
+        if let cached = systemCache[pid] { return cached }
+        if systemCache.count > 512 { systemCache.removeAll() }
+        let value = Self.isSystemApplication(NSRunningApplication(processIdentifier: pid), ownBundlePath: ownBundlePath)
+        systemCache[pid] = value
+        return value
     }
 
-    /// 在 App 的辅助功能窗口里按窗口编号找到这个浮窗，真实位置尺寸与屏上边框一致、可挪才挪，写后读回核对。
-    private func move(pid: pid_t, window number: CGWindowID, frame: CGRect, to target: CGPoint, primaryHeight: CGFloat) -> MoveResult {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.2)
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success,
-              let windows = raw as? [AXUIElement],
-              let element = windows.first(where: { Self.windowNumber($0) == number }) else { return .failed }
+    private func isInputMethod(_ pid: pid_t) -> Bool {
+        if let cached = inputMethodCache[pid] { return cached }
+        if inputMethodCache.count > 512 { inputMethodCache.removeAll() }
+        let value = Self.isInputMethodApplication(NSRunningApplication(processIdentifier: pid))
+        inputMethodCache[pid] = value
+        return value
+    }
+
+    /// 在 WindowServer 预留区停稳后启动的进程（含后台无感同步后的微信输入法）已直接持有原生 57 点 visibleFrame；
+    /// 其浮窗外框若仅底部/侧边透明阴影留白（如微信语音面板底部 30 点阴影）伸入占位区，可见胶囊本体已在应用栏上方，不再二次挪动以免闪烁。
+    private func alreadyHonorsNativeReservation(pid: pid_t, frame: CGRect) -> Bool {
+        guard let uuid = nativeReservedDisplayUUID,
+              let settled = nativeSettledAfter,
+              let zone = zones.first(where: { $0.displayUUID == uuid }),
+              frame.intersects(zone.reservedFrame) else { return false }
+        let launched: Date?
+        if let cached = launchDateCache[pid] {
+            launched = cached
+        } else {
+            let value = NSRunningApplication(processIdentifier: pid)?.launchDate
+            if let value { launchDateCache[pid] = value }
+            launched = value
+        }
+        guard let launched, launched > settled else { return false }
+        let shadowAllowance: CGFloat = 36
+        switch zone.position {
+        case .bottom: return frame.minY >= zone.reservedFrame.maxY - shadowAllowance
+        case .left:   return frame.minX >= zone.reservedFrame.maxX - shadowAllowance
+        case .right:  return frame.maxX <= zone.reservedFrame.minX + shadowAllowance
+        }
+    }
+
+    private func isNonRegular(_ pid: pid_t) -> Bool {
+        if let cached = nonRegularCache[pid] { return cached }
+        if nonRegularCache.count > 512 { nonRegularCache.removeAll() }
+        let value = NSRunningApplication(processIdentifier: pid)?.activationPolicy != .regular
+        nonRegularCache[pid] = value
+        return value
+    }
+
+    private static func isUserDragging(near appKitRect: CGRect, primaryHeight: CGFloat) -> Bool {
+        guard CGEventSource.buttonState(.combinedSessionState, button: .left),
+              let loc = CGEvent(source: nil)?.location else { return false }
+        let pointer = CGPoint(x: loc.x, y: primaryHeight - loc.y)
+        return appKitRect.insetBy(dx: -32, dy: -32).contains(pointer)
+    }
+
+    private static func hasAllowedWindowRole(_ element: AXUIElement) -> Bool {
         var role: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
-              (role as? String) == kAXWindowRole else { return .failed }
+        let allowedRoles: Set<String> = [kAXWindowRole, kAXPopoverRole, "AXSystemDialog"]
+        return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success
+            && (role as? String).map(allowedRoles.contains) == true
+    }
+
+    private static func isMinimized(_ element: AXUIElement) -> Bool {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &raw) == .success else { return false }
+        return (raw as? Bool) == true
+    }
+
+    /// 在 App 的辅助功能窗口（含缓存与无焦点面板子元素兜底）里找到该浮窗，真实位置可挪则挪，写后读回核对。
+    private func move(pid: pid_t, window number: CGWindowID, frame: CGRect, to target: CGPoint,
+                      primaryHeight: CGFloat, isHighLayer: Bool) -> MoveResult {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        let element: AXUIElement
+        if let cached = elementCache[number], Self.windowNumber(cached) == number {
+            element = cached
+        } else if let found = Self.findWindowElement(app: app, number: number) {
+            elementCache[number] = found
+            elementOwner[number] = pid
+            element = found
+        } else {
+            elementCache.removeValue(forKey: number)
+            elementOwner.removeValue(forKey: number)
+            return .failed
+        }
+        AXUIElementSetMessagingTimeout(element, 0.15)
+        guard Self.hasAllowedWindowRole(element), !Self.isMinimized(element) else { return .failed }
         guard let position = Self.position(element), let size = Self.size(element) else { return .failed }
         let actual = CGRect(x: position.x, y: primaryHeight - position.y - size.height, width: size.width, height: size.height)
-        guard abs(actual.minX - frame.minX) < 2, abs(actual.minY - frame.minY) < 2,
-              abs(actual.width - frame.width) < 2, abs(actual.height - frame.height) < 2 else { return .animating }
+        let destination: CGPoint
+        let targetHeight: CGFloat
+        if isHighLayer {
+            if alreadyHonorsNativeReservation(pid: pid, frame: actual) { return .moved }
+            // 高层级浮窗（如微信语音输入胶囊）不会做最小化神灯缩略动画，但会在 60Hz 宽度展开动画中与快照差几像素：
+            // 直接按实时 AX 几何现算目标位置，展开动画途中也始终保持在应用栏上方。
+            guard let liveTarget = DockWorkAreaGeometry.floatingAdjustment(actual, zones: zones, allScreenFrames: allScreenFrames) else { return .moved }
+            destination = liveTarget
+            targetHeight = actual.height
+        } else {
+            guard abs(actual.minX - frame.minX) < 4, abs(actual.minY - frame.minY) < 4,
+                  abs(actual.width - frame.width) < 4, abs(actual.height - frame.height) < 4 else { return .animating }
+            destination = target
+            targetHeight = frame.height
+        }
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXPositionAttribute as CFString, &settable) == .success, settable.boolValue else { return .failed }
-        var point = CGPoint(x: target.x, y: primaryHeight - target.y - frame.height)
+        var point = CGPoint(x: destination.x, y: primaryHeight - destination.y - targetHeight)
         guard let value = AXValueCreate(.cgPoint, &point),
               AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success,
               let moved = Self.position(element) else { return .failed }
-        return abs(moved.x - point.x) < 2 && abs(moved.y - point.y) < 2 ? .moved : .failed
+        return abs(moved.x - point.x) < 4 && abs(moved.y - point.y) < 4 ? .moved : .failed
+    }
+
+    private static func findWindowElement(app: AXUIElement, number: CGWindowID) -> AXUIElement? {
+        for attribute in [kAXWindowsAttribute, kAXChildrenAttribute] {
+            var raw: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, attribute as CFString, &raw) == .success,
+               let elements = raw as? [AXUIElement],
+               let found = elements.first(where: { windowNumber($0) == number }) {
+                return found
+            }
+        }
+        return nil
     }
 
     private static func position(_ element: AXUIElement) -> CGPoint? {
@@ -273,5 +561,8 @@ final class DockFloatingAvoidance: @unchecked Sendable {
 private func dockFloatingObserverCallback(observer: AXObserver, element: AXUIElement, notification: CFString,
                                           refcon: UnsafeMutableRawPointer?) {
     guard let refcon else { return }
-    Unmanaged<DockFloatingAvoidance>.fromOpaque(refcon).takeUnretainedValue().windowEvent()
+    var pid: pid_t = 0
+    AXUIElementGetPid(element, &pid)
+    Unmanaged<DockFloatingAvoidance>.fromOpaque(refcon).takeUnretainedValue()
+        .windowEvent(pid: pid, element: .init(raw: element))
 }

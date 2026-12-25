@@ -29,9 +29,10 @@ The bar has three sections separated by dividers: on the left, pinned apps and f
 - **Open**: click a folder and a panel unfolds beside it (above it when the bar is at the bottom), with a small arrow pointing at the folder, three apps per row, scrolling when it doesn't fit. Clicking a running app switches to it and closes the panel; an app that isn't running bounces in the panel, and the panel closes once it launches (or after three bounces).
 - **Close**: press Esc, click outside the panel, click the folder again, or switch to another app.
 - **Organize**: drag to reorder inside the panel. Drag an app out of the panel: onto a gap in the bar to take it out of the folder and pin it there; onto the center of another app to make a new folder with it; anywhere off the bar and it springs back. “Remove group” (移除分组) in a member's right-click menu takes that app out of the folder and back onto the bar.
-- **Right-click a folder**: Open; “Edit / Rename group…”, which opens the management window; “Ungroup”, which puts the members back where the folder was, in order.
+- **Right-click an app in a folder**: its menu opens up right above that icon; the rows above move up while the icon and everything below stay put. Right-click it again, click elsewhere or press Esc to close the menu.
+- **Right-click a folder**: Open; “Edit / Rename group…”, which opens the Groups page in settings; “Ungroup”, which puts the members back where the folder was, in order.
 - **Remove a folder**: drag the folder icon off the bar and confirm; the folder and its apps leave the bar (the apps aren't uninstalled, and “Undo layout change” brings them back).
-- **Manage folders**: the “Manage folders” window in settings lets you add apps (with “Add app…” or by dragging an .app from Finder into the list), remove apps, reorder, rename and ungroup (with a confirmation). Apps that can't be found are marked as moved or missing. New folders are made by dragging on the bar.
+- **Manage folders**: the Groups (分组) page in settings lists every folder. Open one to rename it, drag to reorder, add apps with the plus button or by dragging an .app from Finder, remove an app with the minus button that appears on hover, or ungroup it. Apps that can't be found are marked as moved or missing. The plus button below the list makes a new folder.
 - **No duplicates**: when an app inside a folder is running, the folder shows a running dot instead of adding another icon to the bar. A folder's badge is the sum of its apps' unread counts.
 
 ### Look and feedback
@@ -39,14 +40,14 @@ The bar has three sections separated by dividers: on the left, pinned apps and f
 - Magnification on hover, name labels, running indicators, launch bounce and unread badges, just like the system Dock.
 - Icons darken when pressed, as in the native Dock; when an app can't be found, its icon shows the native Dock's gray question mark.
 - When an app draws its Dock icon with its own Dock tile plug-in (for example after you change its icon inside the app), the bar shows that icon too.
-- Size, magnification (and its size), running indicators, launch animation and whether windows minimize into the application icon follow the options in System Settings › Desktop & Dock: change them there and the bar follows (except with the shadow Dock). While you drag the Size slider the bar's icons follow; after you let go the slider jumps back to a smaller position, because DockApex uses the hidden system Dock to aim minimized windows at the bar. You can also drag the Dock Size and Hover Magnification sliders in DockApex's settings menu (see below).
+- Size, magnification (and its size), running indicators, launch animation and whether windows minimize into the application icon follow the options in System Settings › Desktop & Dock: change them there and the bar follows. While you drag the Size slider the bar's icons follow; after you let go the slider jumps back to a smaller position, because DockApex uses the hidden system Dock to aim minimized windows at the bar. You can also use the Size and Hover Magnification sliders on the Dock page of DockApex's settings, or drag a divider on the bar to resize it.
 
 ### Clicks and menus
 
 - **Click an app**: opens it if it isn't running, switches to it if it is; if all its windows are minimized, one of them is restored.
 - **Modifier clicks**: ⌘-click shows the item in Finder (file and folder items too); ⌥-click the current app to hide it, or another app to switch to it and hide the previous one; ⌘⌥-click switches to the app and hides all others.
-- **Open a menu**: right-click, Control-click, or press and hold for about half a second. Keep holding, drag onto a menu item and release to choose it.
-- **An app's right-click menu**: Open / Switch, its current windows (◆ marks minimized ones, ✓ the current one), Show in Finder, Keep in bar or Remove from bar, Hide, Quit, Force Quit (with a confirmation). Finder stays first and can't be removed or quit.
+- **Open a menu**: right-click, Control-click, or press and hold for about half a second. With the bar at the bottom, menus grow straight out of the bar's glass as one piece, and slide over when you right-click another icon. Submenus unfold beside the item when the pointer rests on it. Keep holding, drag onto a menu item and release to choose it; arrow keys, Return and Esc work too.
+- **An app's right-click menu**: its current windows (◆ marks minimized ones, ✓ the current one), Keep in bar or Remove from bar, Open at Login, Show in Finder, Show All Windows, Hide and Quit; an app that isn't running has Open instead. Hold ⌥ to turn Hide into Hide Others and Quit into Force Quit (with a confirmation). Finder stays first and can't be removed or quit; when it sits at the end of the bar, right-clicking it also shows buttons for Desktop, Documents and Downloads beside the icon, and you can choose which folders appear on the Dock page in settings.
 
 ### Window previews
 
@@ -62,12 +63,43 @@ Rest the pointer on a running app and thumbnails of its windows pop up, minimize
 - **Open files with an app**: drop files onto an app icon (including apps inside a folder panel) to open them with that app.
 - **Into a folder**: files dropped on a folder item are moved when they're on the same disk and copied across disks (USB drives, network volumes and so on); hold ⌥ to always copy or ⌘ to always move.
 - **Into the Trash**: drop files on the Trash to move them there.
+- **Drop zone**: hold a file near the bar for a moment and two targets grow above the File Shelf: “Put on the shelf” and AirDrop. Neither touches the original file. It needs the File Shelf on the bar and the bar at the bottom, and doesn't appear when you're just passing by, are over another icon, or are dragging an app.
+- **Notices**: a small strip grows from the matching icon and goes away after 4 seconds. Nothing pops up in full screen or while a menu or panel is open.
+  - Downloads: when a file lands in the Downloads folder, the strip shows its name and size; click to open it. You need to have used the File Shelf once.
+  - Timer finished: stays up while the timer is ringing; click to stop.
+  - AI finished: works with ProNotch, when its reminder style is set to “DockApex”. Turn it off on the Dock page in settings.
+
+### Switching windows
+
+- **⌥Tab** switches between windows, so several windows of one app are told apart; the system's ⌘Tab is unchanged. A quick press goes back to the previous window. Keep holding ⌥ to see all windows in the middle of the screen, pick with Tab, the arrow keys (⇧ goes backwards) or the pointer, and release ⌥ to switch; Esc cancels.
+- Windows on every desktop are listed, most recently used first, with their desktop shown on the right. Minimized and hidden windows come last and are restored when chosen.
+- Turn it off on the Dock page in settings. If another app already uses ⌥Tab, that page says so.
 
 ### Files, folders, minimized windows and the Trash
 
 - **Folder items**: click to list the contents, sorted by date modified by default or by name, up to 500 items. Click an item to open it; right-click to open it, show it in Finder, copy it or move it to the Trash; drag an item out; “Open in Finder” at the bottom opens the folder. Click a file item to open it.
-- **Minimized windows**: each minimized window gets a slot in the right section, shown as a window frame holding the app's icon. Click to restore and switch to it; right-click for Show Window and Open / Switch App. If System Settings is set to minimize windows into the application icon, they aren't shown separately, same as the system.
-- **Trash**: shows whether it's empty or full; click to open it; right-click to empty it. When Finder's “Show warning before emptying the Trash” is on, you're asked to confirm first.
+- **Minimized windows**: each minimized window gets a slot in the right section, showing the window as it looked when minimized, with a small app icon in the lower-right corner; without Screen Recording permission it's a window frame holding the app's icon. Click to restore and switch to it; right-click for Show Window and Open / Switch App. If System Settings is set to minimize windows into the application icon, they aren't shown separately, same as the system.
+- **Trash**: shows whether it's empty or full; click to open it; right-click to list what's inside, drag an item out to put it back, or empty the Trash with the button beside the icon, or at the lower right of the list when there's no room there (you're always asked to confirm).
+
+### Widgets
+
+- **Add and arrange**: right-click an empty part of the bar and choose Add Widget (添加小组件). Each small widget is as big as an app icon; widgets that come in several sizes can be resized from their right-click menu. Drag to reorder, and drag off the bar or choose Remove from bar to remove. When the bar is on the left or right, widgets are always small.
+- **In settings**: the Widgets (小组件) page shows a sample bar and every size of the selected widget side by side; click a size to use it.
+- **Open**: click a widget and its panel grows out of the bar. Press Esc, click outside or click it again to close.
+- **System Status**: CPU or memory, shown as a water level that turns orange above 80%. The CPU panel shows the last minute, network speed and the busiest apps; the memory panel lists every open app, highest first. Hover a row to quit that app.
+- **Overview**: CPU and memory together, plus the battery in the large size.
+- **File Shelf**: drop files here to keep them handy, then drag them out, AirDrop, zip or move them. New screenshots and downloads are added automatically and leave after an hour. Only file locations are stored; originals aren't touched unless you choose to move them.
+- **Today**: the date plus your next two events, with a countdown from 30 minutes before and one click to join a Tencent Meeting, Feishu or Zoom call. The panel can also show reminders that are due today or overdue.
+- **External Disks**: appears only while a disk is connected; shows free space and ejects disks.
+- **Shortcuts**: one, two or four buttons that run your shortcuts.
+- **AI Usage**: how much of your Claude, Codex, Grok and Antigravity quota is used, updated every 15 minutes. Each tool's command line must be installed and signed in; Grok's number updates only when you use its command line.
+- **Quick Controls**: keep awake, dark mode, desktop icons and lock screen; the panel adds Night Shift, the screen saver and how long to stay awake.
+- **Sound**: scroll over it to change the volume; the panel mutes and switches output and input devices.
+- **Weather**: current conditions, with hourly and daily forecasts in the panel. Up to 6 cities; swipe to switch between them. Updated every half hour.
+- **Clock**: a clock face, or the time and date; the panel shows up to 6 cities.
+- **Timer**: click to start or pause; right-click for 5, 10 or 25 minutes, a custom length or a stopwatch. It stops when you quit DockApex.
+- **Device Battery**: battery levels of headphones, mice, keyboards and other accessories, as reported by the system. Hidden when nothing is connected.
+- **Countdown**: days left until dates that matter, up to 10, optionally repeating every year.
 
 ### Apps that are uninstalled, moved or reinstalled
 
@@ -82,14 +114,14 @@ None of this happens when auto-hide is on or when an app is full screen on that 
 
 ### Settings and displays
 
-Right-click an empty part of the bar, or click the four-squares icon in the menu bar, to:
+Click the four-squares icon in the menu bar to open settings, undo a layout change, change the Dock position or quit. Right-clicking an empty part of the bar shows the same menu with Add Widget on top. The settings window has four pages (Dock, Groups, Widgets, General); the main options are:
 
-- Manage folders; undo layout changes (one step only; changing settings such as position or icon size also counts as a step)
+- Undo layout change: in the menu; one step only, and changing settings such as position or icon size also counts as a step
 - Position: bottom, left, right
 - Display: main display; all displays (one bar per display); follow the pointer (push the pointer against the edge of another display for about 0.35 seconds and the bar moves there); or a specific display (if it's disconnected, the bar falls back to the main display and returns when it's reconnected)
 - Auto-hide: move the pointer to the screen edge to reveal it. The bar on a display also hides automatically while an app is full screen there
 - Show recent apps: up to 3; turn it off and unpinned apps disappear from the bar when they quit
-- Dock size and hover magnification: two sliders, and the bar follows while you drag. Dock Size is how big icons normally are; Hover Magnification is how big an icon grows when the pointer rests on it. All the way left turns magnification off, and it also changes the Magnification setting in System Settings
+- Size and hover magnification: two sliders, and the bar follows while you drag. Size is how big icons normally are; Hover Magnification is how big an icon grows when the pointer rests on it. All the way left turns magnification off, and it also changes the Magnification setting in System Settings
 - Open at login (登录时打开): start DockApex when you log in
 
 ### Keyboard and accessibility
@@ -100,11 +132,12 @@ Right-click an empty part of the bar, or click the four-squares icon in the menu
 
 ## Privacy
 
-- Folders, pinned order and preferences stay on your Mac, and the app doesn't go online (the About panel only has a link that opens the GitHub page).
+- Folders, pinned order and preferences stay on your Mac. Apart from the Weather widget and the command lines that AI Usage runs, the app doesn't go online (settings only has a link that opens the GitHub page). With Weather on the bar, it asks Open-Meteo for the weather, sending a location rounded to about 10 km; when you search for a city, the name you type goes to Open-Meteo and Apple's place-name service; when you use your current location, Apple's service looks up the city name. Without the widget, no weather is fetched. With AI Usage on the bar, it runs the Claude, Codex and Antigravity command lines every 15 minutes to ask for usage and reads the Grok command line's log; the plan name also comes from Claude's command line. It doesn't read your login credentials, and results aren't saved to disk.
 - The data folder also holds an activity log (recording things like the names of apps you opened or switched to and folder names; it rolls over at about 5 MB and keeps 3 files) and a daily layout backup (7 kept), all local.
-- In everyday use, Screen Recording is used only for the following, and images stay in memory, never written to disk or uploaded:
+- In everyday use, Screen Recording is used only for window previews, ⌥Tab and minimized-window thumbnails, and images stay in memory, never written to disk or uploaded:
   - Window previews: only while you hover, that app's windows are captured one by one as small thumbnails; each is dropped when its window closes or the app quits, and everything is cleared once there are more than 64.
-  - The optional shadow Dock: painting the backdrop under the bar.
+  - ⌥Tab: only while you hold ⌥ and the panel is open, one image of each listed window is captured, including windows on other desktops and minimized ones; a quick press captures nothing. Each is dropped when its window closes or the app quits, and at most 64 are kept.
+  - Minimized-window thumbnails: one small image is captured automatically after a window is minimized, and one for each window already minimized at launch; each is dropped when the window is restored or closed, or the app quits.
 - An app's own Dock tile plug-in runs in a separate helper process that doesn't get DockApex's Accessibility or Screen Recording permissions.
 
 ## Getting started
@@ -126,21 +159,23 @@ After that it opens normally. The system Dock hides itself and the bar appears o
 
 After launch, wake or connecting a display, if the hidden system Dock isn't on the display with the bar, DockApex borrows the pointer for about 1.2 seconds to push it there.
 
-Opening DockApex again while it's running brings up the “Manage folders” window. Only one copy can run at a time: another copy (such as a build from source) opened while it's running quits right away.
+Opening DockApex again while it's running opens the settings window. Only one copy can run at a time: another copy (such as a build from source) opened while it's running quits right away.
 
 ### 3. Grant permissions
 
-Turn these on in System Settings › Privacy & Security. DockApex doesn't remind you about them; without them, the related features simply don't work:
+Turn these on in System Settings › Privacy & Security. Without them, the related features simply don't work; the General page in settings shows which are allowed:
 
 | Permission | Used for |
 | --- | --- |
 | Accessibility | Keeping windows clear of the bar, moving floating bars, listing and switching windows, unread badges, detecting full screen, menus |
-| Screen Recording | Window previews; the optional shadow Dock |
-| Automation › Finder | Emptying the Trash; asked the first time you use it |
+| Screen Recording | Window previews, ⌥Tab, minimized-window thumbnails |
+| Calendar, Reminders | The Today widget; asked only when needed |
+| Location Services | The Weather widget, asked only when you choose to use your current location; you can pick a city instead |
+| Automation › Finder | Listing and emptying the Trash; asked the first time you use it |
 
 ### 4. Quit, update and uninstall
 
-- **Quit**: click the four-squares icon in the menu bar, or right-click an empty part of the bar, and choose Quit (退出); the “Restore system Dock” button in the “Manage folders” window quits too. The system Dock is restored on quit.
+- **Quit**: click the four-squares icon in the menu bar, or right-click an empty part of the bar, and choose Quit (退出). The system Dock is restored on quit.
 - **Update**: download the new DMG, quit DockApex, then drag the new version into Applications to replace the old one. Your folders, settings and granted permissions are kept.
 - **Uninstall**: quit it, then drag “DockApex” from Applications to the Trash. Folders and settings live in `~/Library/Application Support/DockApex` and preferences in `~/Library/Preferences/io.daliang.dockfolders.plist`; delete those too if you no longer need them. Remove the login item in System Settings › General › Login Items.
 
@@ -180,39 +215,22 @@ The system Dock has to be reloaded when DockApex starts and when it quits, and r
 That's DockApex keeping windows clear of the bar: a window that reaches under the bar is pulled back outside it (made narrower when the bar is on the left or right). A newly opened app may fill the screen first and then get shortened. Once you resize the window yourself, DockApex stops adjusting it for reaching under the bar; shortened windows go back to their original size when you quit DockApex.
 
 **An unpinned app stays on the bar after quitting.**
-That's “recent apps”. Right-click an empty part of the bar and untick “Show recent apps” (显示最近使用的 App), or right-click that icon and choose Remove from bar.
+That's “recent apps”. Turn off “Show recent apps” (显示最近使用的 App) on the Dock page in settings, or right-click that icon and choose Remove from bar.
 
 **Where are my folders and settings stored?**
-The installed app keeps them in `~/Library/Application Support/DockApex/`; a build from source keeps them in `Data/` inside the project folder. That covers folders, pinned order, preferences and a daily layout backup (7 kept). Nothing is uploaded. The shadow Dock switch and the login item flag are stored in `~/Library/Preferences/io.daliang.dockfolders.plist`.
-
-**Is there another mode?**
-Yes, the “shadow Dock”: the system Dock stays visible, reserving screen space and receiving minimized windows, with the bar drawn on top of it. It needs Screen Recording and Accessibility permission (to paint the backdrop under the bar), and it isn't used while the bar's auto-hide is on. In this mode the system Dock's pinned items are cleared down to Finder and running apps, its right side is emptied, and recent apps and magnification are turned off; the original values are written back on quit.
-
-Turn it on:
-
-```bash
-defaults write io.daliang.dockfolders useShadowDock -bool true
-```
-
-Turn it off:
-
-```bash
-defaults delete io.daliang.dockfolders useShadowDock
-```
-
-Restart the app for the change to take effect.
+The installed app keeps them in `~/Library/Application Support/DockApex/`; a build from source keeps them in `Data/` inside the project folder. That covers folders, pinned order, preferences and a daily layout backup (7 kept). Nothing is uploaded. The login item flag is stored in `~/Library/Preferences/io.daliang.dockfolders.plist`.
 
 ## Caveats
 
-- By default the app only changes the system Dock's auto-hide, its delay and its icon size (so minimized windows land at the bar), and leaves its pinned items alone; the shadow Dock also changes pinned items, the right side, recent apps, magnification and position. Original values are recorded first and restored on quit, so please quit it normally.
-- Two recovery helpers run alongside the app and quit with it. On first launch it adds itself to your login items (turn this off with “Open at login” in the menu bar menu or in System Settings); no background services are installed.
+- The app only changes the system Dock's auto-hide, its delay and its icon size (so minimized windows land at the bar), and leaves its pinned items alone. Original values are recorded first and restored on quit, so please quit it normally.
+- A few helper processes run alongside the app and quit with it (restoring the system Dock, reading the window list, drawing apps' own Dock icons). On first launch it adds itself to your login items (turn this off with “Open at login” in settings or in System Settings); no background services are installed.
 - Private interfaces it uses include the Dock's reserved screen area (SkyLight), CoreDock, and Accessibility window numbers. A macOS update may break them.
 
 ## Known limitations
 
 - Only one display can have a system-reserved area; in “all displays” mode the others rely on window adjustment.
 - Apps that are already running can't see the bar's reserved space, so their windows are corrected after the fact and may briefly overlap the bar.
-- Window previews and right-click menus without submenus use the system popover (menus with submenus use a regular system menu). Measured on a 5K display, each time the popover appears at a new position or size the system briefly takes about 250 MB of graphics memory, released after about a second.
+- On macOS 26 and later, with the bar at the bottom, menus, folders, widget panels and window previews grow out of the bar's glass; with the bar on the left or right, panels are a separate piece of the same glass. Menus on a side bar still use the system's arrow menu, and older systems (or when an interface is unavailable) use a system popover. Local measurements show a temporary graphics-memory increase of about 250–280 MB while those two appear, which is released afterwards.
 - Some custom Dock tiles and full-screen / Spaces combinations aren't fully covered yet.
 
 ## License

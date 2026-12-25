@@ -25,6 +25,8 @@ import Testing
     let data = Data(#"{"iconSize":37,"maximumIconSize":62,"magnification":true,"showRunningIndicators":true,"showRecentApplications":true,"animateLaunching":true}"#.utf8)
     var options = try JSONDecoder().decode(ShelfOptions.self, from: data)
     #expect(options.displayMode == nil)
+    #expect(options.agentNotices == nil)
+    options.agentNotices = false
     options.displayMode = .specific
     options.displayUUID = "550E8400-E29B-41D4-A716-446655440000"
     #expect(try JSONDecoder().decode(ShelfOptions.self, from: JSONEncoder().encode(options)) == options)

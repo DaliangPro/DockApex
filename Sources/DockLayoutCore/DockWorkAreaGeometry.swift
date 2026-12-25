@@ -14,10 +14,27 @@ struct DockWorkAreaZone: Equatable, Sendable {
 struct DockWorkAreaAdjustment: Equatable, Sendable {
     var frame: CGRect
     var displayUUID: String
+    /// 标准铺满/分屏/平铺几何可第一眼直接收短；仅因高度过半伸进占位的大窗仍做两次观察，避开缩放动画中间帧。
+    var isTiled: Bool = true
 }
 
 /// 公开 AX 兼容避让的几何规则；不声称改变系统真正的 visibleFrame。
 enum DockWorkAreaGeometry {
+    enum WriteStep: Equatable { case size, position }
+
+    /// AX 的位置以左上角为准。只改真正变化的属性，避免相同尺寸的写入再次触发 App 的缩放/平铺约束。
+    static func writeSteps(from current: CGRect, to target: CGRect) -> [WriteStep] {
+        let resize = abs(current.width - target.width) > 0.5 || abs(current.height - target.height) > 0.5
+        let move = abs(current.minX - target.minX) > 0.5 || abs(current.maxY - target.maxY) > 0.5
+        let shrinking = target.width <= current.width && target.height <= current.height
+        return (shrinking ? [WriteStep.size, .position] : [.position, .size]).filter {
+            $0 == .size ? resize : move
+        }
+    }
+
+    /// 连续失败后降为低频重试，既不与 App 反复争抢，也不把短暂繁忙变成永久失效。
+    static func retryDelay(after failures: Int) -> TimeInterval { failures >= 3 ? 30 : 1 }
+
     /// 隐藏系统 Dock 后 NSScreen 可能短暂保留其旧的底部或侧边占位。
     /// 兼容避让以整屏左右和底边为基准，只保留真实菜单栏/刘海所在的顶部边界。
     static func normalizedUsableFrame(screenFrame: CGRect, reportedVisibleFrame: CGRect) -> CGRect {
@@ -72,19 +89,27 @@ enum DockWorkAreaGeometry {
             else { target.size.width = zone.reservedFrame.minX - tiledGap - frame.minX }
         }
         guard target.width >= 280, target.height >= 160, !approximatelyEqual(target, frame) else { return nil }
-        return DockWorkAreaAdjustment(frame: target, displayUUID: zone.displayUUID)
+        return DockWorkAreaAdjustment(frame: target, displayUUID: zone.displayUUID, isTiled: tiled)
     }
 
     /// 悬浮条（HUD 等小浮窗）伸进应用栏时的新位置（左下原点）。已运行的 App 读不到应用栏占位，
     /// 会按“底部没有 Dock”摆放；整体挪开一个占位厚度，保留它原本离屏幕边的间距（与原生 Dock 下的位置一致），
     /// 至少挪到占位外侧；挪了会越出可用区就贴着可用区边，仍放不下返回 nil。只看高度不过可用区 35% 的窗口。
-    static func floatingAdjustment(_ frame: CGRect, zones: [DockWorkAreaZone]) -> CGPoint? {
+    /// 部分语音胶囊自带向下探出屏幕底边的透明阴影留白，屏内面积可能低于一半，因此按相交面积排序并放宽到 25%。
+    /// 多屏上下/左右拼接时，相邻无应用栏屏幕顶边/侧边的贴边刘海浮窗若仅轻微越过拼缝（< 20 点）且主体面积在邻屏，不误推到本屏。
+    static func floatingAdjustment(_ frame: CGRect, zones: [DockWorkAreaZone],
+                                   allScreenFrames: [CGRect] = []) -> CGPoint? {
         guard frame.width >= 1, frame.height >= 1,
               [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite) else { return nil }
-        for zone in zones {
+        let ranked = zones.sorted { intersectionArea(frame, $0.screenFrame) > intersectionArea(frame, $1.screenFrame) }
+        for zone in ranked {
             let reserved = zone.reservedFrame, usable = zone.usableFrame
-            guard frame.intersects(reserved), intersectionArea(frame, zone.screenFrame) >= frame.width * frame.height * 0.5,
+            let zoneArea = intersectionArea(frame, zone.screenFrame)
+            guard frame.intersects(reserved), zoneArea >= frame.width * frame.height * 0.25,
                   frame.height <= usable.height * 0.35 else { continue }
+            if !belongsToZoneAtDisplaySeam(frame, zone: zone, zoneArea: zoneArea, allScreenFrames: allScreenFrames) {
+                continue
+            }
             var origin = frame.origin
             switch zone.position {
             case .bottom:
@@ -103,6 +128,28 @@ enum DockWorkAreaGeometry {
             return origin
         }
         return nil
+    }
+
+    private static func belongsToZoneAtDisplaySeam(_ frame: CGRect, zone: DockWorkAreaZone,
+                                                   zoneArea: CGFloat, allScreenFrames: [CGRect]) -> Bool {
+        guard !allScreenFrames.isEmpty else { return true }
+        let maxOtherArea = allScreenFrames
+            .filter { !approximatelyEqual($0, zone.screenFrame, tolerance: 2) }
+            .map { intersectionArea(frame, $0) }
+            .max() ?? 0
+        guard maxOtherArea > zoneArea else { return true }
+        let minVisibleBodyInZone: CGFloat = 20
+        switch zone.position {
+        case .bottom: return frame.maxY - zone.screenFrame.minY >= minVisibleBodyInZone
+        case .left:   return frame.maxX - zone.screenFrame.minX >= minVisibleBodyInZone
+        case .right:  return zone.screenFrame.maxX - frame.minX >= minVisibleBodyInZone
+        }
+    }
+
+    /// 挪开后很快又伸进栏，只有回到被我们挪走前的原位置才算较劲；跟着光标换到新位置是 App 不知道占位，应再挪一次。
+    static func countsAsFloatingFight(movedFrom: CGRect?, movedAt: TimeInterval?, current: CGRect, now: TimeInterval) -> Bool {
+        guard let movedFrom, let movedAt, now - movedAt < 1.5 else { return false }
+        return approximatelyEqual(movedFrom, current, tolerance: 4)
     }
 
     /// 只恢复仍保持本工具最后应用尺寸的窗口，用户自己拖动或改尺寸后不再接管。

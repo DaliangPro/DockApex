@@ -196,12 +196,7 @@ final class DockIconProvider {
         // IconServices 要图（10-23 实测拖动、建组动画里卡住主线程 150–400 ms，最长一次 3 秒）。底板随深浅色，按外观分别缓存。
         let image = Self.bitmapImage(size: NSSize(width: 128, height: 128), appearance: appearance) { rect in
             // 版式与拖叠建组动画共用（GroupIconGeometry），动画终点与这里画出的图标重合。
-            let plate = GroupIconGeometry.plate(in: rect)
-            let radius = GroupIconGeometry.cornerRadius(of: plate)
-            NSColor.controlBackgroundColor.withAlphaComponent(0.9).setFill()
-            NSBezierPath(roundedRect: plate, xRadius: radius, yRadius: radius).fill()
-            NSColor.white.withAlphaComponent(0.3).setStroke()
-            NSBezierPath(roundedRect: plate, xRadius: radius, yRadius: radius).stroke()
+            Self.drawGroupPlate(in: rect, appearance: appearance)
             for (index, image) in images.enumerated() {
                 image.draw(in: GroupIconGeometry.slot(index, memberCount: memberCount, in: rect))
             }
@@ -210,6 +205,21 @@ final class DockIconProvider {
         statistics.groupSourceLoads += 1
         if groups.count > 128, let current = groups[group.id] { groups = [group.id: current] }
         return image
+    }
+
+    /// 分组底板：中性灰，浅色时比白图标深一档、深色时比黑图标浅一档，两种图标都分得出边；上缘一道细亮边。
+    /// 留一点透，但不能再透：后面有窗口文字时会穿过来。拖叠建组动画用同一张。
+    nonisolated static func drawGroupPlate(in canvas: CGRect, appearance: NSAppearance) {
+        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let plate = GroupIconGeometry.plate(in: canvas), radius = GroupIconGeometry.cornerRadius(of: plate), edge = plate.width * 0.014
+        let shape = NSBezierPath(roundedRect: plate, xRadius: radius, yRadius: radius)
+        NSGradient(starting: NSColor(white: dark ? 0.42 : 0.93, alpha: 0.88), ending: NSColor(white: dark ? 0.32 : 0.84, alpha: 0.88))?.draw(in: shape, angle: -90)
+        NSGraphicsContext.saveGraphicsState()
+        shape.append(NSBezierPath(roundedRect: plate.insetBy(dx: edge, dy: edge), xRadius: radius - edge, yRadius: radius - edge))
+        shape.windingRule = .evenOdd
+        shape.addClip()
+        NSGradient(starting: NSColor(white: 1, alpha: dark ? 0.42 : 0.95), ending: NSColor(white: 1, alpha: dark ? 0.1 : 0.35))?.draw(in: plate, angle: -90)
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     /// 最小化窗口在应用栏上的图标：窗口样框里放 App 图标。按 App 与外观缓存成位图：原先每次刷新都新建绘制闭包，

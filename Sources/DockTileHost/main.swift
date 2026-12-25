@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 
 /// 代原生 Dock 运行 App 自带的 Dock 图标插件（NSDockTilePlugIn），把它画出的图标存成 PNG 交给应用栏。
 /// 用户在 App 里换过的图标（如 Ghostty 自定义图标、Codex 图标偏好）只经由插件画给 Dock，普通取图标接口拿到的是默认图标。
@@ -21,7 +22,7 @@ final class TileHost {
     private let output: URL
     private var tiles: [StandInDockTile] = []
     private var plugins: [NSObject] = []
-    private var written: [String: Data] = [:]
+    private var written: [String: SHA256.Digest] = [:]
 
     init(output: URL) { self.output = output }
 
@@ -43,13 +44,20 @@ final class TileHost {
 
     /// 内容不变时不重写、不通知。
     private func write(_ view: NSView, name: String) {
-        view.frame = NSRect(x: 0, y: 0, width: 256, height: 256)
-        view.layoutSubtreeIfNeeded()
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-        view.cacheDisplay(in: view.bounds, to: rep)
-        guard let data = rep.representation(using: .png, properties: [:]), written[name] != data else { return }
-        written[name] = data
-        do { try data.write(to: output.appendingPathComponent(name), options: .atomic) } catch { return }
+        // 画图和编码的中间数据有好几兆，写完立刻放掉，不等下一次事件循环。
+        let changed = autoreleasepool { () -> Bool in
+            view.frame = NSRect(x: 0, y: 0, width: 256, height: 256)
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            guard let data = rep.representation(using: .png, properties: [:]) else { return false }
+            let digest = SHA256.hash(data: data)
+            guard written[name] != digest else { return false }
+            written[name] = digest
+            do { try data.write(to: output.appendingPathComponent(name), options: .atomic) } catch { return false }
+            return true
+        }
+        guard changed else { return }
         DistributedNotificationCenter.default().postNotificationName(
             Notification.Name("io.daliang.dockfolders.dock-tile-updated"), object: name, userInfo: nil, deliverImmediately: true)
     }

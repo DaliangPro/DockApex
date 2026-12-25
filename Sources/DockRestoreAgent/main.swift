@@ -32,8 +32,8 @@ func runDockRestoreAgent() throws {
         print(try DockStopGuardProtocol.selfTest())
         return
     }
-    if arguments.count == 2, arguments[0] == "--guard-dock-stop" {
-        try DockStopGuardHelper.run(encodedIdentity: arguments[1])
+    if arguments.count == 2, arguments[0] == "--guard-dock-session" {
+        try DockSessionStopGuardHelper.run(encodedIdentity: arguments[1])
         return
     }
     if arguments == ["--self-test"] {
@@ -47,7 +47,7 @@ func runDockRestoreAgent() throws {
             return
         }
         let restored = try NativeDockRecovery.withLock(at: location) {
-            let session = try NativeDockRecovery.load(location.state)
+            let session = try NativeDockRecovery.loadCurrent(at: location).session
             return try NativeDockRecovery.restoreLocked(at: location, expectedID: session.id)
         }
         print(restored ? "已结束 Dock 隐藏会话，并按备份条件恢复；您后来更改的字段予以保留。" : "该会话已经结束，无需重复恢复。")
@@ -68,6 +68,7 @@ func runDockRestoreAgent() throws {
     guard valid else { throw NativeDockError.message("恢复子进程没有匹配的活动会话。") }
     FileHandle.standardOutput.write(Data("READY\n".utf8))
 
+    var retry = NativeDockRecovery.Retry()
     while true {
         var finished = false
         do {
@@ -76,27 +77,30 @@ func runDockRestoreAgent() throws {
                     finished = true
                     return
                 }
-                let session = try NativeDockRecovery.load(location.state)
+                let session = try NativeDockRecovery.loadCurrent(at: location).session
                 if !NativeDockRecovery.ownerIsAlive(session) {
                     try NativeDockRecovery.restoreLocked(at: location, expectedID: id)
                     finished = true
                 }
             }
+            retry.succeeded()
         } catch {
             // 瞬时同步失败时重试；只输出错误阶段，不记录用户输入或其他应用内容。
-            let message = "\(ISO8601DateFormatter().string(from: Date())) 恢复重试：\(error.localizedDescription)\n"
-            let log = location.directory.appendingPathComponent("watchdog-\(id.uuidString).log")
-            if !FileManager.default.fileExists(atPath: log.path) {
-                _ = FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            }
-            if let handle = try? FileHandle(forWritingTo: log) {
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: Data(message.utf8))
-                try? handle.close()
+            if retry.failed(error.localizedDescription) {
+                let message = "\(ISO8601DateFormatter().string(from: Date())) 恢复重试：\(error.localizedDescription)\n"
+                let log = location.directory.appendingPathComponent("watchdog-\(id.uuidString).log")
+                if !FileManager.default.fileExists(atPath: log.path) {
+                    _ = FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                }
+                if let handle = try? FileHandle(forWritingTo: log) {
+                    _ = try? handle.seekToEnd()
+                    try? handle.write(contentsOf: Data(message.utf8))
+                    try? handle.close()
+                }
             }
         }
         if finished { return }
-        Thread.sleep(forTimeInterval: 0.5)
+        Thread.sleep(forTimeInterval: retry.delay)
     }
 }
 

@@ -5,7 +5,7 @@ import Foundation
 /// 大小会被本应用拿去对准最小化落点，是否用户改的由调用方判断。
 /// 值直接向系统 Dock 读（CoreDock），只有运行指示没有读取接口，从偏好文件读：系统 Dock 改了设置要过约 5 秒才写进
 /// 偏好文件（10-25 实测拖完放大滑块 6 秒应用栏才跟上），只看文件就跟不上。偏好文件变了、或系统设置在前台时每 0.2 秒，
-/// 读一次、和上次比，有变化才回调；启动时先回调一次当前值。影子 Dock 会改写放大，那时是否跟随也由调用方判断。
+/// 读一次、和上次比，有变化才回调；启动时先回调一次当前值。是否跟随由调用方按当前运行状态判断。
 final class NativeDockSettingsWatcher: @unchecked Sendable {
     struct Values: Equatable, Sendable {
         var magnification: Bool
@@ -53,7 +53,8 @@ final class NativeDockSettingsWatcher: @unchecked Sendable {
     }
 
     /// 默认值与 AppController.nativeOptions 一致。
-    static func read(path: String, readsDock: Bool) -> Values {
+    /// 系统 Dock 没有回应（例如调度中心期间被冻结）时返回 nil：读取接口超时不报错，给的是默认值，不能当真。
+    static func read(path: String, readsDock: Bool) -> Values? {
         let preferences = (try? PropertyListSerialization.propertyList(from: Data(contentsOf: URL(fileURLWithPath: path)), format: nil)) as? [String: Any] ?? [:]
         func value(_ key: String) -> Any? { preferences[key] }
         var values = Values(magnification: (value("magnification") as? Bool) ?? false,
@@ -62,7 +63,10 @@ final class NativeDockSettingsWatcher: @unchecked Sendable {
                             animateLaunching: (value("launchanim") as? Bool) ?? true,
                             minimizeToApplication: (value("minimize-to-application") as? Bool) ?? false,
                             tileSize: value("tilesize") as? Double)
-        if readsDock, let live = CoreDockSettings.read() {
+        let began = ProcessInfo.processInfo.systemUptime
+        let live = readsDock ? CoreDockSettings.read() : nil
+        guard ProcessInfo.processInfo.systemUptime - began < 1 else { return nil }
+        if let live {
             values.magnification = live.magnification
             values.largeSize = min(128, max(32, live.largeSize))
             values.animateLaunching = live.animateLaunching
@@ -100,7 +104,13 @@ final class NativeDockSettingsWatcher: @unchecked Sendable {
     }
 
     private func reload() {
-        let values = Self.read(path: path, readsDock: readsDock)
+        guard let values = Self.read(path: path, readsDock: readsDock) else {
+            pending?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.reload() }
+            pending = work
+            queue.asyncAfter(deadline: .now() + 2, execute: work)
+            return
+        }
         guard values != last else { return }
         last = values
         onChange(values)

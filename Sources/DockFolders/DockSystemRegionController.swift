@@ -34,6 +34,7 @@ final class DockSystemRegionController {
     private(set) var activeReservedArea: DockReservedArea?
     /// 上次进锁核对系统预留区的时刻。刷新应用栏很频繁，每次都同步读 WindowServer 时，它一忙主线程就要等几十到几百毫秒。
     private var lastVerified: TimeInterval = 0
+    private var verifying = false
     /// 按最近一次登记的结果判断，不读 WindowServer。
     var isApplied: Bool { activeDisplayUUID != nil && lastAppliedValue != nil }
     /// 实时读一次系统预留区核对，只在明确要诊断时用。
@@ -59,13 +60,14 @@ final class DockSystemRegionController {
     }
 
     @discardableResult
-    func update(areas: [DockReservedArea], preferredDisplayUUID: String? = nil) -> Bool {
+    func update(areas: [DockReservedArea], preferredDisplayUUID: String? = nil, force: Bool = false) -> Bool {
         self.areas = areas; self.preferredDisplayUUID = preferredDisplayUUID
         guard enabled else { return false }
         defer { scheduleStateNotification() }
         do {
             guard let area = selectArea(areas, preferredDisplayUUID: preferredDisplayUUID) else {
-                let success = releaseRegion()
+                // 用户开了自动隐藏、没有可占位的屏时：这里只交还系统区域，分屏工具的留白由 syncTilingHelperGaps 决定是否还原。
+                let success = releaseRegion(restoreTilingHelpers: false)
                 if success { lastError = nil }
                 return success
             }
@@ -83,12 +85,12 @@ final class DockSystemRegionController {
             }
             let requested = try DockSystemRegionValue.reservation(screenFrame: area.screenFrame, reservedFrame: area.reservedFrame,
                                                                  primaryHeight: primaryHeight, edge: edge)
-            // 区域没变且 2 秒内核对过就不再进锁、读 WindowServer；系统 Dock 改写预留区最迟在 2 秒后的下一次刷新时
-            // 发现（10 秒定时刷新兜底）。
+            // 区域没变就不在主线程读 WindowServer：显示器刚唤醒时它要几秒才回，12-21 实测应用栏因此卡住 6.8 秒。
+            // 超过 2 秒没核对时在后台读一次，被系统 Dock 改写了才回来重新登记（10 秒定时刷新兜底）。
             let now = ProcessInfo.processInfo.systemUptime
-            if requested == lastAppliedValue, activeDisplayUUID == area.displayUUID, sessionID != nil, watchdog?.isRunning == true,
-               now - lastVerified < 2 {
+            if !force, requested == lastAppliedValue, activeDisplayUUID == area.displayUUID, sessionID != nil, watchdog?.isRunning == true {
                 activeReservedArea = area
+                if now - lastVerified >= 2 { verifyInBackground(requested) }
                 return true
             }
             let api = try obtainAPI()
@@ -123,14 +125,66 @@ final class DockSystemRegionController {
         }
     }
 
+    /// 系统 Dock 刚执行完尺寸或自动隐藏切换后立即越过 2 秒节流复核一次，确保全局预留区槽位不被清零。
     @discardableResult
-    func stopAndRestore() -> Bool {
+    func reassertNow() -> Bool {
+        lastVerified = 0
+        return update(areas: areas, preferredDisplayUUID: preferredDisplayUUID, force: true)
+    }
+
+    private func verifyInBackground(_ expected: DockSystemRegionValue) {
+        guard !verifying, let api, let id = sessionID else { return }
+        verifying = true
+        Task.detached(priority: .utility) { [weak self] in
+            let current = try? api.read()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                verifying = false
+                // 读的期间换了区域或已停止，这次结果作废。
+                guard enabled, sessionID == id, lastAppliedValue == expected, let current else { return }
+                if current.matches(expected) { lastVerified = ProcessInfo.processInfo.systemUptime }
+                else { reassertNow() }
+            }
+        }
+    }
+
+    @discardableResult
+    func stopAndRestore(restoreTilingHelpers: Bool = true) -> Bool {
         enabled = false; settleTask?.cancel(); settleTask = nil
         lifecycleRevision &+= 1
         notificationTask?.cancel(); notificationTask = nil; reportedState = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer); NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
-        return releaseRegion()
+        return releaseRegion(restoreTilingHelpers: restoreTilingHelpers)
+    }
+
+    /// 在预留区同一会话锁下同步 Rectangle / Hookshot 的屏幕边缘留白（仅在主屏含应用栏占位时生效）。
+    /// areas 传平时的占位（不计全屏时的临时隐藏），免得进出一次全屏就改两次留白、重启两次工具。
+    func syncTilingHelperGaps(areas: [DockReservedArea], runningDomains: Set<String>) -> TilingHelperGapRecovery.SyncOutcome {
+        guard enabled, let owner = DockSystemRegionOwner.capture(getpid()) else {
+            return TilingHelperGapRecovery.SyncOutcome(changedDomains: [], appliedAt: nil)
+        }
+        let primaryUUID = NSScreen.screens.first.map { DockDisplayDescriptor.uuid(for: $0) }
+        let primaryArea = primaryUUID.flatMap { uuid in areas.first(where: { $0.displayUUID == uuid }) }
+        let edge: DockSystemRegionEdge?
+        let thickness: Double
+        if let primaryArea {
+            switch primaryArea.position {
+            case .bottom: edge = .bottom; thickness = Double(primaryArea.reservedFrame.height.rounded())
+            case .left: edge = .left; thickness = Double(primaryArea.reservedFrame.width.rounded())
+            case .right: edge = .right; thickness = Double(primaryArea.reservedFrame.width.rounded())
+            }
+        } else {
+            edge = nil
+            thickness = 0
+        }
+        let mainScreenOnly = areas.count <= 1
+        return (try? DockSystemRegionRecovery.withLock(at: location) {
+            TilingHelperGapRecovery.syncLocked(
+                edge: edge, thickness: thickness, mainScreenOnly: mainScreenOnly,
+                owner: owner, runningDomains: runningDomains, at: location
+            )
+        }) ?? TilingHelperGapRecovery.SyncOutcome(changedDomains: [], appliedAt: nil)
     }
 
     private var currentReportedState: ReportedState {
@@ -205,16 +259,26 @@ final class DockSystemRegionController {
         watchdog = process; control = input
     }
 
-    private func releaseRegion() -> Bool {
+    private func releaseRegion(restoreTilingHelpers: Bool = true) -> Bool {
         defer {
             // EOF 唤醒助手再次条件核对；不直接 terminate，保证异常路径仍能恢复。
             try? control?.fileHandleForWriting.close(); control = nil; watchdog = nil
             sessionID = nil; activeDisplayUUID = nil; activeReservedArea = nil; lastAppliedValue = nil
         }
-        guard let id = sessionID else { return true }
+        guard let id = sessionID else {
+            if restoreTilingHelpers {
+                let restored = (try? DockSystemRegionRecovery.withLock(at: location) {
+                    TilingHelperGapRecovery.restoreLocked(at: location)
+                }) ?? []
+                if !restored.isEmpty { TilingHelperGapRecovery.relaunchRunningHelpers(bundleIdentifiers: restored) }
+            }
+            return true
+        }
         do {
             let api = try obtainAPI()
-            _ = try DockSystemRegionRecovery.withLock(at: location) { try DockSystemRegionRecovery.restoreLocked(location, expectedID: id, api: api) }
+            _ = try DockSystemRegionRecovery.withLock(at: location) {
+                try DockSystemRegionRecovery.restoreLocked(location, expectedID: id, api: api, restoreTilingHelpers: restoreTilingHelpers)
+            }
             lastError = nil
             return true
         } catch {

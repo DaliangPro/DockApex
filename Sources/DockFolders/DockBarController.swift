@@ -18,10 +18,8 @@ final class DockBarController: NSObject {
     /// 应用栏是否正在屏幕上（含自动隐藏/全屏时的唤出过程）。
     var onPresentationChanged: ((Bool) -> Void)?
     /// 自制菜单打开/关闭；用于暂停标签遮盖，避免把系统菜单截进遮盖画面。
-    var onMenuState: ((Bool) -> Void)?
     private(set) var isPresented = false
     private(set) var isHovering = false
-    private(set) var isNear = false
     private let onOpen: (String, CGPoint) -> Void
     private let onMerge: (String, String) -> Void
     private let onReorder: (String, Int) -> Void
@@ -29,8 +27,15 @@ final class DockBarController: NSObject {
     private let onContext: (String) -> NSMenu
     private let onRemove: (String) -> Void
     private let onFocus: (Bool) -> Void
+    /// 拖分隔线调大小：开始时收起面板，松手时把新尺寸交出去保存。
+    var onResizeBegan: (() -> Void)?
+    var onResizeEnded: ((CGFloat) -> Void)?
+    /// 正在拖分隔线时的图标尺寸。只改画面，占位、保存和别的屏等松手再更新：占位每变一次，输入法和分屏工具都会跟着重启。
+    private var resizingIconSize: CGFloat?
+    private var showsResizeCursor = false
     private var panel: DockMotionPanel?
     private var surface: DockMotionSurface?
+    private static let normalPanelLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 2)
     private var hintPanel: NSPanel?
     private var hintLabel: NSTextField?
     private var hintBubble: HintBubbleView?
@@ -49,6 +54,18 @@ final class DockBarController: NSObject {
     private var presentedFrame = CGRect.zero
     private var exposure: CGFloat = 0
     private var wantsVisible = false
+    /// 系统 Dock 必须露出来的那一两秒里应用栏整条让开，免得两条叠在一起。占位和交互状态不变。
+    private(set) var isSuspended = false
+    /// 平时的窗口只属于桌面，不进全屏页面：滑到全屏时应用栏留在桌面上，不用跟过去再收起，也就不会闪；滑回来时它本来就在。
+    /// 系统只在窗口第一次上屏时决定它进不进全屏，之后改不了（12-22 实测），所以在全屏里唤出时换到另一个窗口。
+    private var desktopPanel: DockMotionPanel?
+    private var fullscreenPanel: DockMotionPanel?
+    private var container: NSView?
+    /// 右键菜单从玻璃里长出时，窗口向上多留的高度；只在开合时各改一次窗口，不逐帧改。
+    private var menuHeadroom: CGFloat = 0
+    /// 所在屏正显示全屏页面，应用栏完整地留在桌面上，当前看不到。
+    private var parked = false
+    private var isOnFullscreenSpace: Bool { screen.map { fullscreenDisplays.contains(screenID($0)) } == true }
     private var hideDeadline: TimeInterval?
     private var holds = Set<String>()
     private var pointerCapture = false
@@ -121,22 +138,69 @@ final class DockBarController: NSObject {
         if panel == nil { makePanel() }
         ensureHintPanel()
         chooseValidScreen()
-        self.autoHide = configuredAutoHide || screen.map { fullscreenDisplays.contains(screenID($0)) } == true
+        self.autoHide = configuredAutoHide || isOnFullscreenSpace
         let hidingChanged = previousAutoHide != self.autoHide
         updateGeometry(snap: initial || moved)
         surface?.update(items: items, position: position, metrics: fittedMetrics(), appearance: appearance)
         installObservers()
-        if initial || moved || hidingChanged || !self.autoHide { reveal("show:\(initial ? "i" : "")\(moved ? "m" : "")\(hidingChanged ? "h" : "")\(!self.autoHide ? "a" : "")") }
+        if parked, configuredAutoHide || !isOnFullscreenSpace { unpark(sliding: configuredAutoHide) }
+        if isOnFullscreenSpace, !configuredAutoHide, parked || initial || moved || hidingChanged { park() }
+        else if initial || moved || hidingChanged || !self.autoHide { reveal("show:\(initial ? "i" : "")\(moved ? "m" : "")\(hidingChanged ? "h" : "")\(!self.autoHide ? "a" : "")") }
         if self.autoHide, holds.isEmpty { hideDeadline = hideDeadline ?? now + (initial ? 1.2 : appearance.hideDelay) }
         startFrames()
+    }
+
+    /// 只换图片或名称（小组件内容更新）：不重排、不改窗口，拖动中也直接换。
+    func updateRuntime(_ updates: [DockDisplayItem]) {
+        let map = Dictionary(updates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        items = items.map { map[$0.id] ?? $0 }
+        if let pending = pendingShow { pendingShow = (pending.items.map { map[$0.id] ?? $0 }, pending.position, pending.autoHide, pending.appearance) }
+        surface?.updateRuntime(updates)
     }
 
     /// 使用当前呈现矩形；面板、菜单和 VoiceOver 与用户看到的位置一致。
     func anchorRect(for id: String) -> CGRect? { surface?.screenRect(for: id) }
     func previewAnchor(for id: String) -> WindowPreviewController.Anchor? { surface?.previewAnchor(for: id) }
+    func growthSite(for id: String) -> DockGrowthSite? { surface.map { DockGrowthSite(surface: $0, id: id) } }
     /// 未放大时的位置（静止布局），不随指针悬停变化。
     func restingRect(for id: String) -> CGRect? { surface?.restingScreenRect(for: id) }
     func retainGroupAnchor(_ id: String) { surface?.retainGroupAnchor(id) }
+    /// 拖着文件靠近时弹投放区用：应用栏完整露着、没有展开别的内容时才给。
+    func dropZoneSpot(for id: String, at point: CGPoint) -> DockDropZoneSpot? {
+        guard enabled, !parked, !isSuspended, exposure > 0.99, position == .bottom else { return nil }
+        return surface?.dropZoneSpot(for: id, at: point)
+    }
+    /// 从这个图标上长出提示：全屏页面上不弹；应用栏平时藏着的，先等它滑出来。
+    func noticeSpot(for id: String) -> DockNoticeSpot {
+        guard enabled, !isSuspended, !isOnFullscreenSpace, !holds.contains("mission-control"), let surface, let screen,
+              surface.hasItem(id), !surface.isBusyForNotice else { return .blocked }
+        guard !parked, exposure > 0.99, !surface.isClosingGrowth else { return .wait }
+        guard let anchor = surface.screenRect(for: id) else { return .blocked }
+        return .ready(anchor: anchor, site: DockGrowthSite(surface: surface, id: id), position: position, visible: screen.visibleFrame)
+    }
+    func containsScreenPoint(_ point: CGPoint) -> Bool { !parked && surface?.containsScreenPoint(point) == true }
+    func anticipateMinimization() {
+        guard enabled, !parked else { return }
+        if autoHide { reveal("anticipate-minimize"); hideDeadline = max(hideDeadline ?? 0, now + 1.0) }
+        surface?.anticipateMinimization()
+        startFrames()
+    }
+
+    func setMissionControlActive(_ active: Bool) {
+        guard enabled else { return }
+        setInteractionHold("mission-control", active: active)
+        if active, !isSuspended {
+            if exposure < 1 || parked {
+                parked = false
+                usePanel(fullscreen: isOnFullscreenSpace)
+                exposure = 1
+                wantsVisible = true
+                applyWindowFrame()
+                if !isPresented { isPresented = true; onPresentationChanged?(true) }
+            }
+            if let panel, !panel.isVisible { panel.orderFrontRegardless() }
+        }
+    }
 
     /// 仅诊断用：当前图标在屏幕上的位置，便于验收脚本定位点击与拖动目标。
     var itemFramesForDiagnostics: [[String: Any]] {
@@ -169,10 +233,12 @@ final class DockBarController: NSObject {
                      "inside": surface?.containsScreenPoint(currentPointer) == true, "frames": frameDisplayLink.map { !$0.isPaused } ?? false,
                      "panel": panel.map { NSStringFromRect($0.frame) } ?? "", "ignores": panel?.ignoresMouseEvents == true]]
     }
-    var reservedArea: DockReservedArea? {
-        guard enabled, !autoHide, let screen, let displayUUID else { return nil }
+    var reservedArea: DockReservedArea? { autoHide ? nil : restingArea }
+    /// 平时的占位：全屏时的临时隐藏不算，只有用户自己开了自动隐藏才没有。
+    var restingArea: DockReservedArea? {
+        guard enabled, !configuredAutoHide, let screen, let displayUUID else { return nil }
         let frame = screen.frame
-        let thickness = DockMotionLayout.restingThickness(metrics: fittedMetrics())
+        let thickness = DockMotionLayout.restingThickness(metrics: fittedMetrics(live: false))
         let reserved: CGRect
         switch position {
         case .bottom: reserved = CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: thickness)
@@ -200,12 +266,70 @@ final class DockBarController: NSObject {
     }
 
     private func applyFullscreenPolicy() {
-        let next = configuredAutoHide || screen.map { fullscreenDisplays.contains(screenID($0)) } == true
+        let fullscreen = isOnFullscreenSpace
+        if !fullscreen { usePanel(fullscreen: false) }
+        let next = configuredAutoHide || fullscreen
         guard next != autoHide else { return }
         autoHide = next
-        if next, holds.isEmpty { hideDeadline = now + 0.08; startFrames() }
-        else if !next { reveal("fullscreen-off") }
+        if next { park() }
+        else { unpark(sliding: false); reveal("fullscreen-off") }
         notifyGeometryChanged()
+    }
+
+    /// 切到全屏页面：应用栏原样留在桌面，不做收起动画。在全屏里唤出又收起之后也回到这个状态。
+    private func park() {
+        parked = true
+        surface?.dropGrowth()
+        wantsVisible = false; hideDeadline = nil
+        if hintPanel?.isVisible == true { hintPanel?.orderOut(nil) }
+        lastHint = nil
+        if isHovering { isHovering = false; onPresentationChanged?(isPresented) }
+        usePanel(fullscreen: false)
+        if !isSuspended {
+            exposure = 1
+            applyWindowFrame()
+            if let panel, !panel.isVisible { panel.orderFrontRegardless() }
+        }
+        startFrames()
+    }
+
+    /// sliding：接下来要从屏幕边滑出来，先回到完全收起的位置。
+    private func unpark(sliding: Bool) {
+        guard parked else { return }
+        parked = false
+        if sliding { exposure = 0; applyWindowFrame() }
+    }
+
+    /// 把应用栏内容放进桌面窗口或全屏窗口；内容、位置和交互状态都不变。
+    private func usePanel(fullscreen: Bool) {
+        guard let container, let current = panel else { return }
+        let wanted: DockMotionPanel
+        if fullscreen { wanted = fullscreenPanel ?? makeWindow(fullscreen: true); fullscreenPanel = wanted }
+        else { guard let desktopPanel else { return }; wanted = desktopPanel }
+        guard wanted !== current else { return }
+        wanted.title = current.title; wanted.setAccessibilityTitle(current.title)
+        wanted.setFrame(current.frame, display: false)
+        wanted.ignoresMouseEvents = current.ignoresMouseEvents
+        current.contentView = NSView()
+        wanted.contentView = container
+        panel = wanted
+        applyWindowFrame()
+        if current === fullscreenPanel {
+            current.orderOut(nil)
+            if !isSuspended, exposure > 0.01 { wanted.orderFrontRegardless() }
+        }
+    }
+
+    /// 有面板、菜单开着或正在拖动时，不能突然收起应用栏。
+    var isInteracting: Bool { !holds.isEmpty || isDragging }
+
+    func setSuspended(_ suspended: Bool) {
+        guard isSuspended != suspended else { return }
+        isSuspended = suspended
+        guard enabled else { return }
+        if suspended { surface?.dropGrowth(); hintPanel?.orderOut(nil); lastHint = nil }
+        else if wantsVisible || !autoHide || parked, let panel, !panel.isVisible { panel.orderFrontRegardless() }
+        startFrames()
     }
 
     func setInteractionHold(_ reason: String, active: Bool) {
@@ -215,18 +339,20 @@ final class DockBarController: NSObject {
             if holds.isEmpty { hideDeadline = now + appearance.hideDelay; surface?.releaseActiveGroup() }
         }
         // 分组/文件面板打开时，应用栏自己的名称提示会浮在面板之上；先收掉并暂停，关闭后恢复。
-        if reason == "group" || reason == "files" {
-            suppressesHint = active
+        // 几个面板会接连顶替（活动提示被分组顶掉），都收了才恢复。
+        let panels: Set<String> = ["group", "files", "widget", "drop-zone", "notice"]
+        if panels.contains(reason) {
+            suppressesHint = !holds.isDisjoint(with: panels)
             if active { showHint(nil, anchor: .zero) }
         }
-        if reason == "menu" { onMenuState?(active) }
     }
 
     func hide() {
         enabled = false
         pendingShow = nil
         hideDeadline = nil
-        holds.removeAll()
+        surface?.dropGrowth()
+        holds.removeAll(); suppressesHint = false
         surface?.cancelInteraction()
         surface?.releaseActiveGroup()
         stopFrames()
@@ -241,6 +367,8 @@ final class DockBarController: NSObject {
         globalMonitor = nil; localMonitor = nil; screenObserver = nil
         exposure = 0; wantsVisible = false
         if isPresented { isPresented = false; onPresentationChanged?(false) }
+        parked = false
+        usePanel(fullscreen: false)
         panel?.orderOut(nil)
         hintPanel?.orderOut(nil)
         notifyGeometryChanged()
@@ -274,11 +402,16 @@ final class DockBarController: NSObject {
         return NSScreen.screens
     }
 
-    private func fittedMetrics() -> DockMotionMetrics {
+    /// 图标最大能到多少：整条栏不超出屏幕。
+    private var largestIconSize: CGFloat {
         let frame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let length = (position == .bottom ? frame.width : frame.height) - 50
-        let available = (length - CGFloat(max(0, items.count - 1)) * 7 - 60) / CGFloat(max(1, items.count))
-        let base = min(max(16, appearance.iconSize), max(16, available))
+        return max(16, DockMotionLayout.largestFittingIconSize(items: motionItems(items), available: length))
+    }
+
+    private func fittedMetrics(live: Bool = true) -> DockMotionMetrics {
+        let wanted = (live ? resizingIconSize : nil) ?? appearance.iconSize
+        let base = min(max(16, wanted), largestIconSize)
         return DockMotionMetrics(iconSize: base, maximumIconSize: max(base, min(128, appearance.maxIconSize)), magnification: appearance.magnification)
     }
 
@@ -291,7 +424,9 @@ final class DockBarController: NSObject {
         let available = (vertical ? frame.height : frame.width) - 24
         let length = min(available, max(90, DockMotionLayout.baseLength(items: motion, metrics: metrics)
                                       + (metrics.maximumIconSize - metrics.iconSize) * 5.2))
-        let thickness = metrics.maximumIconSize + metrics.edgeInset + 13
+        // 拖分隔线期间窗口一次留够最大尺寸，不随图标逐帧改窗口。
+        let thickest = resizingIconSize == nil ? metrics.maximumIconSize : max(metrics.maximumIconSize, min(128, largestIconSize))
+        let thickness = thickest + metrics.edgeInset + 13
         switch position {
         case .bottom: targetFrame = CGRect(x: frame.midX - length / 2, y: frame.minY, width: length, height: thickness)
         case .left: targetFrame = CGRect(x: frame.minX, y: frame.midY - length / 2, width: thickness, height: length)
@@ -326,22 +461,26 @@ final class DockBarController: NSObject {
             }
             defer { previousRegion = region }
             return DockMotionItem(id: item.id,
-                                  canMerge: !item.id.hasPrefix("system:") && !item.id.hasPrefix("file:") && item.id != DockMotionSurface.finderID,
-                                  separatorBefore: previousRegion != nil && previousRegion != region)
+                                  canMerge: DockMotionSurface.canMergeID(item.id),
+                                  separatorBefore: previousRegion != nil && previousRegion != region, span: item.span)
         }
     }
 
-    private func makePanel() {
+    private func makeWindow(fullscreen: Bool) -> DockMotionPanel {
         let panel = DockMotionPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = "DockApex · 应用栏"
         panel.setAccessibilityTitle(panel.title)
-        // 影子模式下系统 Dock 与补底位于 Dock 层及其上一层，应用栏始终在两者之上。
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 2)
+        panel.level = Self.normalPanelLevel
         panel.isOpaque = false; panel.backgroundColor = .clear
         panel.hasShadow = false; panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false; panel.isMovable = false
         panel.isExcludedFromWindowsMenu = true; panel.acceptsMouseMovedEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, fullscreen ? .fullScreenAuxiliary : .fullScreenNone, .stationary, .ignoresCycle]
+        return panel
+    }
+
+    private func makePanel() {
+        let panel = makeWindow(fullscreen: false)
         let surface = DockMotionSurface()
         surface.onOpen = { [weak self] id, point in
             if let item = self?.items.first(where: { $0.id == id }), item.isGroup || (id.hasPrefix("file:") && item.acceptsFileDrops) { self?.surface?.retainGroupAnchor(id) }
@@ -355,9 +494,20 @@ final class DockBarController: NSObject {
         surface.onHint = { [weak self] text, anchor in self?.showHint(text, anchor: anchor) }
         surface.onHold = { [weak self] reason, active in self?.setInteractionHold(reason, active: active) }
         surface.onNeedsFrames = { [weak self] in self?.startFrames() }
+        surface.onResize = { [weak self] phase in self?.resize(phase) }
+        surface.onMenuHeadroom = { [weak self] height in
+            guard let self, self.menuHeadroom != height else { return }
+            self.menuHeadroom = height
+            self.applyWindowFrame()
+        }
         surface.onDragState = { [weak self] internalDrag, active in self?.dragState(internalDrag: internalDrag, active: active) }
-        panel.contentView = surface
-        self.panel = panel; self.surface = surface
+        // 收起时窗口不动，只让应用栏在窗口里滑出边缘；滑出去的部分由这层裁掉。
+        let container = NSView()
+        container.wantsLayer = true; container.layer?.masksToBounds = true
+        container.addSubview(surface)
+        panel.contentView = container
+        self.panel = panel; desktopPanel = panel; self.container = container; self.surface = surface
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak surface] in surface?.warmUpMenu() }
     }
 
     private func dragState(internalDrag: Bool, active: Bool) {
@@ -377,6 +527,42 @@ final class DockBarController: NSObject {
         }
     }
 
+    private var resizeStart: CGFloat = 37
+    private func resize(_ phase: DockMotionSurface.ResizePhase) {
+        switch phase {
+        case .began:
+            resizeStart = fittedMetrics().iconSize
+            resizingIconSize = resizeStart
+            onResizeBegan?()
+            setInteractionHold("resize", active: true)
+            pointerCapture = true
+        case .moved(let translation):
+            guard resizingIconSize != nil else { return }
+            let size = DockMotionLayout.resizedIconSize(from: resizeStart, translation: translation, position: position, limit: largestIconSize)
+            guard size != resizingIconSize else { return }
+            resizingIconSize = size
+        case .ended:
+            guard let size = resizingIconSize else { return }
+            let final = min(size.rounded(), largestIconSize.rounded(.down))
+            resizingIconSize = nil
+            pointerCapture = false
+            if final != resizeStart { appearance.iconSize = final; onResizeEnded?(final) }
+            setInteractionHold("resize", active: false)
+        }
+        updateGeometry(snap: true)
+        surface?.update(items: items, position: position, metrics: fittedMetrics(), appearance: appearance)
+        updateResizeCursor()
+        startFrames()
+    }
+
+    /// 指针在分隔线上（或正拖着它）时换成调大小的光标。
+    private func updateResizeCursor() {
+        let wanted = resizingIconSize != nil || (!parked && exposure > 0.9 && surface?.isOnSeparator(currentPointer) == true)
+        if wanted { DockResizeCursor.set(position == .bottom ? .resizeUpDown : .resizeLeftRight) }
+        else if showsResizeCursor { DockResizeCursor.set(.arrow) }
+        showsResizeCursor = wanted
+    }
+
     /// 栏内拖动期间接收按键（Esc 取消拖动）。
     private func captureKeyboard() {
         guard let panel, let surface else { return }
@@ -392,8 +578,8 @@ final class DockBarController: NSObject {
         onFocus(false)
     }
 
-    /// 事件的全局屏幕坐标（AppKit 左下原点）。补底等无 window 引用的本应用窗口，locationInWindow 是窗口内坐标，不能直接当屏幕坐标。
-    nonisolated private static func screenPoint(of event: NSEvent) -> CGPoint {
+    /// 事件的全局屏幕坐标（AppKit 左下原点）。无 window 引用的本应用窗口，locationInWindow 是窗口内坐标，不能直接当屏幕坐标。
+    nonisolated fileprivate static func screenPoint(of event: NSEvent) -> CGPoint {
         if let location = event.cgEvent?.location {
             let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
             return CGPoint(x: location.x, y: primaryHeight - location.y)
@@ -453,18 +639,17 @@ final class DockBarController: NSObject {
 
     private func pointerUpdated(isClick: Bool) {
         guard enabled else { return }
-        let point = currentPointer
+        let point = parked ? Self.awayPointer : currentPointer
+        let edgePoint = currentPointer
         let pointerChanged = lastPointer.map { hypot(point.x - $0.x, point.y - $0.y) > 0.2 } ?? true
         lastPointer = point
         let time = now
         let inside = surface?.containsScreenPoint(point) == true
         if inside != isHovering { isHovering = inside; onPresentationChanged?(isPresented) }
-        let near = targetFrame.insetBy(dx: -160, dy: -160).contains(point)
-        if near != isNear { isNear = near; onPresentationChanged?(isPresented) }
         if !holds.isEmpty { hideDeadline = nil }
         else if inside, exposure > 0.2 { hideDeadline = nil }
         else if autoHide, wantsVisible { hideDeadline = hideDeadline ?? time + appearance.hideDelay }
-        let edgeScreen = eligibleScreens.first { DockMotionLayout.isAtEdge(point, screen: $0.frame, position: position) }
+        let edgeScreen = eligibleScreens.first { DockMotionLayout.isAtEdge(edgePoint, screen: $0.frame, position: position) }
         if let edgeScreen {
             let id = screenID(edgeScreen)
             if screen.map(screenID) != id, surface?.isDragging != true, holds.isEmpty {
@@ -486,8 +671,13 @@ final class DockBarController: NSObject {
         if !autoHide { wantsVisible = true }
         if (exposure > 0.01 || wantsVisible), surface?.needsContinuousFrames == true
             || pointerChanged && (inside || surface?.hasHoverAppearance == true) { startFrames() }
+        surface?.hoverMenu(at: edgePoint); surface?.hoverEndTray(at: edgePoint)
         updateMousePassThrough()
+        updateResizeCursor()
     }
+
+    /// 应用栏留在桌面、眼前是全屏页面时，屏幕底边的指针不该让它放大或弹名称。
+    private static let awayPointer = CGPoint(x: -1_000_000, y: -1_000_000)
 
     private func recordPointer(_ point: CGPoint, timestamp: TimeInterval) {
         guard eventPointer == nil || timestamp >= eventPointer!.timestamp else { return }
@@ -512,9 +702,11 @@ final class DockBarController: NSObject {
     private func reveal(_ reason: String = "") {
         guard enabled else { return }
         if exposure < 0.5 { revealLog.append(String(format: "%.1f %@ cur%@ hw%@ ev%@", now, reason, NSStringFromPoint(currentPointer), NSStringFromPoint(NSEvent.mouseLocation), eventPointer.map { NSStringFromPoint($0.point) } ?? "-")); if revealLog.count > 12 { revealLog.removeFirst() } }
+        unpark(sliding: true)
+        if exposure <= 0.01 { usePanel(fullscreen: isOnFullscreenSpace) }
         hideDeadline = nil
         wantsVisible = true
-        if exposure <= 0.01 { panel?.orderFrontRegardless() }
+        if exposure <= 0.01, !isSuspended { panel?.orderFrontRegardless() }
         startFrames()
     }
 
@@ -567,7 +759,7 @@ final class DockBarController: NSObject {
             if link.isPaused {
                 lastFrameTime = now; frameStartedAt = nil
                 // 面板层级高于普通窗口，已在屏上就不用重排；每次重排都要同步等 WindowServer，忙时卡几十到几百毫秒。
-                if wantsVisible, let panel, !panel.isVisible { panel.orderFrontRegardless() }
+                if wantsVisible, !isSuspended, let panel, !panel.isVisible { panel.orderFrontRegardless() }
                 link.isPaused = false
             }
             return
@@ -580,7 +772,7 @@ final class DockBarController: NSObject {
         link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
         frameDisplayLink = link
         frameDisplayID = id
-        if wantsVisible, let panel, !panel.isVisible { panel.orderFrontRegardless() }
+        if wantsVisible, !isSuspended, let panel, !panel.isVisible { panel.orderFrontRegardless() }
         link.add(to: .main, forMode: .common)
     }
 
@@ -612,12 +804,12 @@ final class DockBarController: NSObject {
         let fraction: CGFloat = reduce ? 1 : CGFloat(1 - exp(-delta / 0.055))
         presentedFrame = DockMotionLayout.interpolated(presentedFrame, toward: targetFrame, fraction: fraction)
         if rectDelta(presentedFrame, targetFrame) < 0.08 { presentedFrame = targetFrame }
-        let goal: CGFloat = wantsVisible || !holds.isEmpty || !autoHide ? 1 : 0
+        let goal: CGFloat = !isSuspended && (parked || wantsVisible || !holds.isEmpty || !autoHide) ? 1 : 0
         exposure += (goal - exposure) * (reduce ? 1 : CGFloat(1 - exp(-delta / 0.055)))
         if abs(exposure - goal) < 0.003 { exposure = goal }
         applyWindowFrame()
         if (exposure > 0.01) != isPresented { isPresented = exposure > 0.01; onPresentationChanged?(isPresented) }
-        let pointer = currentPointer
+        let pointer = parked ? Self.awayPointer : currentPointer
         if lastFramePointer.map({ hypot(pointer.x - $0.x, pointer.y - $0.y) > 0.2 }) ?? true { lastPointerMotion = callbackStarted }
         lastFramePointer = pointer
         let moving = surface?.advance(time: time, delta: delta, pointer: pointer) ?? false
@@ -627,8 +819,8 @@ final class DockBarController: NSObject {
         // 否则画面只在鼠标事件到达时才更新，节奏跟着事件走，显得掉帧。指针停住 0.3 秒后再挂起。
         let tracking = callbackStarted - lastPointerMotion < 0.3 && surface?.containsScreenPoint(pointer) == true
         if goal == 0, exposure == 0 {
-            panel?.orderOut(nil); hintPanel?.orderOut(nil)
-            pauseFrames()
+            if isOnFullscreenSpace, !configuredAutoHide, !isSuspended, !parked { park() }
+            else { panel?.orderOut(nil); hintPanel?.orderOut(nil); pauseFrames() }
         } else if !moving, !tracking, exposure == goal, presentedFrame == targetFrame {
             pauseFrames()
         }
@@ -641,22 +833,48 @@ final class DockBarController: NSObject {
     private func updateMousePassThrough() {
         guard let panel else { return }
         let ignoresMouseEvents = !pointerCapture && surface?.isDragging != true
-            && !holds.contains("menu") && surface?.containsScreenPoint(currentPointer) != true
+            && !holds.contains("menu") && surface?.isResizing != true && !containsScreenPoint(currentPointer)
         // AppKit 的 setter 即使值相同也会修改 WindowServer tags 并提交事务；只在命中状态真正改变时更新。
         if panel.ignoresMouseEvents != ignoresMouseEvents { panel.ignoresMouseEvents = ignoresMouseEvents }
     }
 
+    /// 应用栏窗口铺满整条屏幕边（厚度与应用栏相同），条目增减时不逐帧改窗口尺寸：每改一次都要等窗口服务回执，
+    /// 窗口最小化时它正忙，一次要等 0.1–0.23 秒，应用栏伸缩一卡一卡（10-25 用户反馈、卡顿栈）。
+    /// 栏内的玻璃和图标本来就按目标平滑过渡；布局在窗口里居中，窗口与应用栏都居中于屏幕，位置不变。
+    /// 窗口透明处在栏外，鼠标照样穿透（见 updateMousePassThrough）。
     private func applyWindowFrame() {
         guard let panel, !presentedFrame.isEmpty else { return }
+        var content = presentedFrame
         var frame = presentedFrame
-        let offset = (position == .bottom ? frame.height + 8 : frame.width + 8) * (1 - exposure)
-        switch position {
-        case .bottom: frame.origin.y -= offset
-        case .left: frame.origin.x -= offset
-        case .right: frame.origin.x += offset
+        if let screen {
+            switch position {
+            case .bottom: frame = CGRect(x: screen.frame.minX, y: frame.minY, width: screen.frame.width, height: frame.height)
+            case .left, .right: frame = CGRect(x: frame.minX, y: screen.frame.minY, width: frame.width, height: screen.frame.height)
+            }
         }
-        if panel.frame != frame { panel.setFrame(frame, display: false) }
-        if let screen { surface?.setScreenClip(frame.intersection(screen.frame).offsetBy(dx: -frame.minX, dy: -frame.minY)) }
+        // 窗口不能跟着移出屏幕：下方或旁边紧挨另一块屏时，系统会把它当成那块屏的窗口，挪到那边的菜单栏下面，
+        // 应用栏收到一半就消失，滑出时要到最后一刻才跳出来（12-22 实测 y -59 直接变成 -126）。
+        let offset = (position == .bottom ? frame.height + 8 : frame.width + 8) * (1 - exposure)
+        var slide = CGPoint.zero
+        switch position {
+        case .bottom: slide.y = -offset
+        case .left: slide.x = -offset
+        case .right: slide.x = offset
+        }
+        content.origin.x += slide.x; content.origin.y += slide.y
+        // 菜单长出的部分只加在窗口上方；应用栏视图的尺寸和位置不变，栏上的布局不受影响。
+        var window = frame
+        if position == .bottom { window.size.height += menuHeadroom }
+        if panel.frame != window { panel.setFrame(window, display: false) }
+        if let surface {
+            let local = CGRect(origin: slide, size: frame.size)
+            if surface.frame != local { surface.frame = local }
+        }
+        surface?.contentScreenFrame = content
+        if let screen {
+            let clip = frame.intersection(screen.frame).offsetBy(dx: -frame.minX, dy: -frame.minY)
+            surface?.setScreenClip(clip)
+        }
     }
 
     /// 预建名称提示的玻璃胶囊，避免第一次悬停时在主线程现建窗口和材质。
@@ -693,7 +911,8 @@ final class DockBarController: NSObject {
     }
 
     private func showHint(_ text: String?, anchor: CGRect) {
-        guard !suppressesHint, !WindowPreviewController.shared.isShown, let text, exposure > 0.9 else {
+        // 菜单开着时不写图标名，只写留白里那几个图标按钮的名字。
+        guard !suppressesHint || surface?.namesEndButton == true, !WindowPreviewController.shared.isShown, let text, exposure > 0.9 else {
             if hintPanel?.isVisible == true { hintPanel?.orderOut(nil) }
             lastHint = nil
             return
@@ -736,6 +955,20 @@ final class DockBarController: NSObject {
     }
 }
 
+/// 应用栏从不激活本应用，普通的 NSCursor.set() 会被系统忽略；先给窗口服务连接打上“后台也能换光标”的标记。
+@MainActor
+enum DockResizeCursor {
+    private static let allowed: Bool = {
+        typealias Connection = @convention(c) () -> Int32
+        typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let connection = dlsym(handle, "SLSMainConnectionID"), let set = dlsym(handle, "SLSSetConnectionProperty") else { return false }
+        let id = unsafeBitCast(connection, to: Connection.self)()
+        return unsafeBitCast(set, to: SetProperty.self)(id, id, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
+    }()
+    static func set(_ cursor: NSCursor) { if allowed { cursor.set() } }
+}
+
 @MainActor
 private final class DockMotionPanel: NSPanel {
     var permitsKey = false
@@ -755,8 +988,12 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     var onHint: ((String?, CGRect) -> Void)?
     var onHold: ((String, Bool) -> Void)?
     var onNeedsFrames: (() -> Void)?
+    enum ResizePhase { case began, moved(CGPoint), ended }
+    var onResize: ((ResizePhase) -> Void)?
     var onDragState: ((Bool, Bool) -> Void)?
     private(set) var isDragging = false
+    /// 应用栏本身（不含窗口铺满屏幕边的透明部分）在屏幕上的位置，由控制器每帧更新。
+    var contentScreenFrame = CGRect.zero
     private var items: [DockDisplayItem] = []
     private var icons: [String: DockMotionIcon] = [:]
     private var motion: [DockMotionItem] = []
@@ -766,6 +1003,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     private var presented: [String: CGRect] = [:]
     private var layoutFrames: [String: CGRect] = [:]
     private var lastClip = CGRect.null
+    private var lastClipBounds = CGRect.null
     private var backdropRect = CGRect.zero
     private var separators: [CGRect] = []
     private var placeholder: CGRect?
@@ -788,7 +1026,8 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     private var grabOffset = CGPoint.zero
     private var dragPoint = CGPoint.zero
     private var dragGap: Int?
-    private var dragSize: CGFloat = 37
+    /// 拖动影子的尺寸：宽小组件不是方形。
+    private var dragGhostSize = CGSize(width: 37, height: 37)
     private var dragStarted: TimeInterval = 0
     private var lastDragEvent: TimeInterval = 0
     private var hardwareDragObservedDown = false
@@ -803,11 +1042,57 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     private var ghostPanel: NSPanel?
     private var ghostView: DockMotionGhost?
     private var launching: [String: TimeInterval] = [:]
+    private static let arrivalDuration: TimeInterval = 0.16
+    private var arriving: [String: TimeInterval] = [:]
+    /// 刚入栏、画面还没到的条目：占着位置但不露面，画面到了才开始淡入。
+    private var awaitingArtwork: Set<String> = []
+    private var anticipatedMinimizationUntil: TimeInterval?
     private var observedMenu: NSMenu?
     private weak var forwardedMenuDelegate: NSMenuDelegate?
-    private var menuID: String?
     private var menuSnapshot: DockMotionSnapshot?
     private var layoutReleasedAt: TimeInterval?
+    /// 从玻璃里长出的右键菜单。收回动画走完才置空；收回期间 menuClosing 为 true，不再响应点选。
+    private var grownMenu: DockGrownMenu?
+    private var menuClosing = false
+    /// 玻璃长出与收回的动作；菜单和面板共用。
+    private var motionGrowth = DockGlassMotion()
+    /// 收到底时应用栏上沿的一下弹动。
+    private var landing: DockGlassDent?
+    /// 接在分组上面的预览显出多少。
+    private var riderReveal: CGFloat = 0
+    /// 菜单旁边展开子项时，子项那一段的高度，以及菜单本身的左右边。收起后留到玻璃收回菜单的宽度为止。
+    private var sideStep: (height: DockGrownMenu.Spring, minX: CGFloat, maxX: CGFloat, opensRight: Bool)?
+    private var menuKeyTap: DockMenuKeyTap?
+    private var menuMonitors: [Any] = []
+    /// 菜单开着换到另一个图标：冻结的放大布局平滑过渡到新图标，不跳。
+    private var menuSettleFraction: CGFloat?
+    /// 正在打开的菜单走玻璃长出，不用给系统菜单窗口加淡入。
+    private var canGrowCurrent = false
+    private static weak var surfaceWithMenu: DockMotionSurface?
+    /// 从玻璃里长出的面板（分组、文件夹、窗口预览），与菜单共用同一块玻璃和同一组弹簧，互相切换时玻璃直接滑过去。
+    private var grownPanel: DockGrownOccupant?
+    /// 接在分组上面的窗口预览。
+    private var grownRider: DockGrownOccupant?
+    private struct PanelPlace { enum Side { case left, right, free }; var side: Side; var minX: CGFloat; var foot: CGFloat }
+    /// 窗口预览的位置在出现时定下；分组和文件夹展开时应用栏的布局本来就冻结，每帧现算。
+    private var panelPlace: PanelPlace?
+    private var panelScreenRect = CGRect.zero
+    private var departedGrowth: (id: String, midX: CGFloat)?
+    /// 面板伸出端头时应用栏多出来的那一截（本视图坐标），以及放在里面的按钮。
+    private var widened = CGRect.zero
+    private lazy var endTray = DockEndTray()
+    /// 右键空白处时点的位置，菜单正对这里。
+    private var blankCenter: CGFloat?
+    private var reservedHeadroom: CGFloat = 0
+    private var toneSpan: CGFloat = 100
+    /// 菜单需要窗口在应用栏上方多留的高度；0 为收回。
+    var onMenuHeadroom: ((CGFloat) -> Void)?
+    /// 拖动松手后的落位：各图标和底板从松手那一刻的位置按固定曲线滑到新布局，计时从第一帧画面开始、每帧最多推进 1/60 秒，
+    /// 不按帧间隔逐帧逼近（松手时保存、重排占了主线程，第一帧间隔变长就会一下走掉大半程）。
+    private var settle: (start: [String: CGRect], backdrop: CGRect, last: TimeInterval?, elapsed: TimeInterval)?
+    private static let settleDuration: TimeInterval = 0.25
+    /// 第一帧图标正好画在浮动图标处，再过一帧才收起浮动图标，避免中间空一帧或两个图像错开。
+    private var ghostHideFrames = 0
     private var dragSizes: [String: CGFloat] = [:]
     private var mergeSnapshot: DockMotionSnapshot?
     private var overlayState = DockMotionOverlayState()
@@ -815,18 +1100,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        if #available(macOS 26.0, *) {
-            // 圆角对齐原生 Dock：10-23 同一壁纸下截图拟合原生约 13.4 点（原先 15 点偏圆）。
-            let glass = NSGlassEffectView(); glass.style = .regular; glass.cornerRadius = 13
-            glass.contentView = NSView()
-            // 不开交互玻璃：实测悬停放大扫动时它让每帧多出约 3ms 的玻璃重排，120Hz 下明显掉帧。
-            backdrop = glass
-        } else {
-            let effect = NSVisualEffectView(); effect.material = .popover; effect.blendingMode = .behindWindow; effect.state = .active
-            effect.wantsLayer = true; effect.layer?.cornerRadius = 13; effect.layer?.masksToBounds = true
-            backdrop = effect
-        }
-        backdrop.setAccessibilityElement(false)
+        backdrop = makeBackdrop()
         addSubview(backdrop)
         overlay.autoresizingMask = [.width, .height]
         overlay.setAccessibilityElement(false)
@@ -840,6 +1114,30 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { true }
 
+    /// 玻璃背景。圆角对齐原生 Dock：10-23 同一壁纸下截图拟合原生约 13.4 点（原先 15 点偏圆）；12-19 垫纯色实测原生
+    /// 52 点高时约 14 点，按高度比例到应用栏的 49.5 点也是约 13.4。自建玻璃用 13.4，系统玻璃两支仍用 13。
+    /// macOS 26 起深浅色都用自建玻璃，按原生实测参数各一套（12-19 浅色、12-19 深色垫图卡实测：面不模糊、只做色调映射，
+    /// 上下缘有亮边，边缘一圈有折射），随外观自己切换；系统玻璃的各种变体都带模糊和灰雾，调不出原生的样子。
+    /// 私有类不可用时退回系统玻璃，不开交互玻璃：实测悬停放大扫动时它让每帧多出约 3ms 的玻璃重排，120Hz 下明显掉帧。
+    private func makeBackdrop() -> NSView {
+        let view: NSView
+        if #available(macOS 26.0, *), DockGlassBackdropView.isSupported {
+            let glass = DockGlassBackdropView(); glass.cornerRadius = 13.4
+            view = glass
+        } else if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(); glass.style = .regular; glass.cornerRadius = 13
+            glass.contentView = NSView()
+            view = glass
+        } else {
+            let effect = NSVisualEffectView(); effect.material = .popover; effect.blendingMode = .behindWindow; effect.state = .active
+            effect.wantsLayer = true; effect.layer?.cornerRadius = 13; effect.layer?.masksToBounds = true
+            view = effect
+        }
+        view.setAccessibilityElement(false)
+        view.frame = backingAlignedRect(backdropRect, options: .alignAllEdgesNearest)
+        return view
+    }
+
     func update(items: [DockDisplayItem], position: DockPosition, metrics: DockMotionMetrics, appearance: DockBarAppearance) {
         self.items = items; self.position = position; self.metrics = metrics; self.visualSettings = appearance
         var priorRegion: Int?
@@ -847,14 +1145,41 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
             let region: Int
             switch item.section { case .applications: region = 0; case .running, .recent: region = 1; case .files: region = 2 }
             defer { priorRegion = region }
-            return DockMotionItem(id: item.id, canMerge: canMove(item.id) && !item.id.hasPrefix("file:"), separatorBefore: priorRegion != nil && priorRegion != region)
+            return DockMotionItem(id: item.id, canMerge: Self.canMergeID(item.id), separatorBefore: priorRegion != nil && priorRegion != region, span: item.span)
         }
         let ids = Set(items.map(\.id))
-        for (id, view) in icons where !ids.contains(id) { view.removeFromSuperview(); icons.removeValue(forKey: id); presented.removeValue(forKey: id); layoutFrames.removeValue(forKey: id) }
+        let previousOrder = self.icons.keys.count
+        let dynamicUpdate = !presented.isEmpty
+        for (id, view) in icons where !ids.contains(id) {
+            view.removeFromSuperview()
+            icons.removeValue(forKey: id)
+            if id == (grownMenu?.id ?? grownPanel?.growthID), let frame = presented[id] { departedGrowth = (id, frame.midX) }
+            presented.removeValue(forKey: id)
+            layoutFrames.removeValue(forKey: id)
+            arriving.removeValue(forKey: id); awaitingArtwork.remove(id)
+        }
+        var minimizedArrived = false
         for item in items {
-            if let existing = icons[item.id] { existing.update(item) }
-            else { let icon = DockMotionIcon(item: item); icon.surface = self; addSubview(icon); icons[item.id] = icon }
+            if let existing = icons[item.id] { existing.update(item); revealArtwork(item) }
+            else {
+                let icon = DockMotionIcon(item: item); icon.surface = self; addSubview(icon); icons[item.id] = icon
+                if dynamicUpdate, item.id.hasPrefix("system:window:") {
+                    minimizedArrived = true
+                    if item.awaitsArtwork {
+                        awaitingArtwork.insert(item.id)
+                        icon.alphaValue = 0
+                    } else if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                        arriving[item.id] = ProcessInfo.processInfo.systemUptime + Self.arrivalDuration
+                        icon.alphaValue = 0.05
+                    }
+                }
+            }
             if item.isRunning { launching.removeValue(forKey: item.id) }
+        }
+        if minimizedArrived { anticipatedMinimizationUntil = nil }
+        if dynamicUpdate, (minimizedArrived || icons.count != previousOrder) {
+            layoutReleasedAt = ProcessInfo.processInfo.systemUptime
+            onNeedsFrames?()
         }
         setAccessibilityChildren(items.compactMap { icons[$0.id] })
         // 展开期间条目变化（如有应用启动）时，按新条目重算锁定的布局，面板仍对准文件夹。
@@ -867,24 +1192,43 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     func updateRuntime(_ items: [DockDisplayItem]) {
         let runtime = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.items = self.items.map { runtime[$0.id] ?? $0 }
-        for item in items { icons[item.id]?.update(item) }
+        for item in items { icons[item.id]?.update(item); revealArtwork(item) }
         updateOverlay()
     }
 
+    private func revealArtwork(_ item: DockDisplayItem) {
+        guard !item.awaitsArtwork, awaitingArtwork.remove(item.id) != nil else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { icons[item.id]?.alphaValue = 1 }
+        else { arriving[item.id] = ProcessInfo.processInfo.systemUptime + Self.arrivalDuration }
+        onNeedsFrames?()
+    }
+
     private func canMove(_ id: String) -> Bool { !id.hasPrefix("system:") && id != Self.finderID }
+    /// 能参与拖叠建组的只有 App 与分组；系统入口、文件、小组件都不行。
+    static func canMergeID(_ id: String) -> Bool {
+        !id.hasPrefix("system:") && !id.hasPrefix("file:") && !id.hasPrefix("module:") && id != finderID
+    }
     private var localPointer: CGPoint {
         pointer
     }
 
-    /// 窗口预览的弹出位置：与右键菜单一样从图标外侧弹出（底部 Dock 时在上方），箭头指向此刻图标的位置。
-    /// 应用栏窗口按最大放大量定长、不随放大变化，预览挂在栏上不会跟着放大回落横移。
+    /// 窗口预览的位置：底部应用栏从这个图标上方的玻璃里长出来，左右应用栏在图标外侧单独弹出。
     func previewAnchor(for id: String) -> WindowPreviewController.Anchor? {
-        guard let frame = presented[id] else { return nil }
-        switch position {
-        case .bottom: return .init(view: self, rect: CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height + 3), edge: .maxY)
-        case .left: return .init(view: self, rect: CGRect(x: frame.minX, y: frame.minY, width: frame.width + 3, height: frame.height), edge: .maxX)
-        case .right: return .init(view: self, rect: CGRect(x: frame.minX - 3, y: frame.minY, width: frame.width + 3, height: frame.height), edge: .minX)
-        }
+        guard let frame = presented[id], let window, window.isVisible else { return nil }
+        return .init(rect: window.convertToScreen(convert(frame, to: nil)), position: position, site: DockGrowthSite(surface: self, id: id))
+    }
+
+    func hasItem(_ id: String) -> Bool { icons[id] != nil }
+    /// 开着菜单或面板、正在拖动或调大小。
+    var isBusyForNotice: Bool { isResizing || isDragging || observedMenu != nil || (grownMenu ?? grownPanel as AnyObject?) != nil && !menuClosing }
+    var isClosingGrowth: Bool { menuClosing }
+
+    func dropZoneSpot(for id: String, at point: CGPoint) -> DockDropZoneSpot? {
+        guard let frame = presented[id], let window, window.isVisible, !isResizing, sourceID == nil else { return nil }
+        let local = convert(window.convertPoint(fromScreen: point), from: nil)
+        return .init(bar: window.convertToScreen(convert(backdropRect, to: nil)), icon: window.convertToScreen(convert(frame, to: nil)),
+                     site: DockGrowthSite(surface: self, id: id), isBusy: grownMenu != nil || grownPanel != nil || observedMenu != nil,
+                     hitID: DockMotionLayout.hitTest(local, frames: presented, orderedIDs: items.map(\.id), expansion: 0))
     }
 
     func screenRect(for id: String) -> CGRect? {
@@ -901,20 +1245,86 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     }
 
     func containsScreenPoint(_ point: CGPoint) -> Bool {
+        if containsBarPoint(point) { return true }
+        guard let window, window.isVisible else { return false }
+        return widened.contains(convert(window.convertPoint(fromScreen: point), from: nil))
+    }
+    /// 不含面板伸出端头时加宽的那一截：指针在那里时图标不放大。
+    private func containsBarPoint(_ point: CGPoint) -> Bool {
         guard let window, window.isVisible else { return false }
         let local = convert(window.convertPoint(fromScreen: point), from: nil)
         let iconsUnion = presented.filter { $0.key != sourceID }.values.reduce(CGRect.null) { $0.union($1) }
-        return backdropRect.insetBy(dx: -6, dy: -5).contains(local)
+        return openMenuContains(local) || backdropRect.insetBy(dx: -6, dy: -5).contains(local)
             || !iconsUnion.isNull && iconsUnion.insetBy(dx: -4, dy: -4).contains(local)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden else { return nil }
+        // point 是上级视图的坐标；应用栏视图只在收起滑动时才有偏移。
+        if let menu = grownMenu, !menuClosing, menu.contains(convert(point, from: superview)) { return menu.clip.hitTest(convert(point, from: superview)) }
+        if endTray.superview === self, let button = endTray.button(at: convert(point, from: superview)) { return button }
+        if widened.contains(convert(point, from: superview)) { return endTray }
+        if separatorContains(point) { return self }
         if let id = DockMotionLayout.hitTest(point, frames: presented, orderedIDs: items.map(\.id)), let icon = icons[id] { return icon }
         return backdropRect.contains(point) ? self : nil
     }
 
-    var needsContinuousFrames: Bool { observedMenu == nil && (isDragging || !launching.isEmpty) }
+    private func separatorContains(_ point: CGPoint) -> Bool {
+        separators.contains { DockMotionLayout.separatorHandle($0, background: backdropRect, position: position, metrics: metrics).contains(point) }
+    }
+
+    /// 屏幕上这一点能按住调大小：在分隔线上，没有菜单、面板开着，也没在拖图标。
+    func isOnSeparator(_ screenPoint: CGPoint) -> Bool {
+        guard let window, window.isVisible, !isDragging, observedMenu == nil, grownMenu == nil, activeGroupID == nil else { return false }
+        return separatorContains(convert(window.convertPoint(fromScreen: screenPoint), from: nil))
+    }
+
+    // MARK: 拖分隔线调大小
+
+    /// 按下的位置；移动超过 2 点才算开始，只点一下不动。
+    private var resizeOrigin: CGPoint?
+    private(set) var isResizing = false
+    private var resizeSawButton = false
+
+    override func mouseDown(with event: NSEvent) {
+        guard separatorContains(convert(event.locationInWindow, from: nil)) else { super.mouseDown(with: event); return }
+        if event.modifierFlags.contains(.control) { super.mouseDown(with: event); return }
+        resizeOrigin = DockBarController.screenPoint(of: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let resizeOrigin else { super.mouseDragged(with: event); return }
+        let point = DockBarController.screenPoint(of: event)
+        let translation = CGPoint(x: point.x - resizeOrigin.x, y: point.y - resizeOrigin.y)
+        if !isResizing {
+            guard abs(position == .bottom ? translation.y : translation.x) > 2 else { return }
+            isResizing = true; resizeSawButton = false
+            onResize?(.began)
+        }
+        onResize?(.moved(translation))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard resizeOrigin != nil else { super.mouseUp(with: event); return }
+        endResize()
+    }
+
+    private func endResize() {
+        resizeOrigin = nil
+        guard isResizing else { return }
+        isResizing = false
+        onResize?(.ended)
+    }
+
+    var needsContinuousFrames: Bool {
+        isResizing || observedMenu == nil && (isDragging || !launching.isEmpty || !arriving.isEmpty || anticipatedMinimizationUntil != nil) || settle != nil || ghostHideFrames > 0
+    }
+
+    func anticipateMinimization() {
+        guard !isDragging else { return }
+        anticipatedMinimizationUntil = ProcessInfo.processInfo.systemUptime + 0.75
+        onNeedsFrames?()
+    }
     var interactionSummary: [String: Any] {
         ["hot": hotID ?? "",
          "pressed": pressedID ?? "", "activeGroup": activeGroupID ?? "", "menuOpen": observedMenu != nil,
@@ -923,8 +1333,13 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     var hasHoverAppearance: Bool { hotID != nil || activeGroupID != nil }
 
     func setScreenClip(_ rect: CGRect) {
-        guard rect != lastClip else { return }
+        guard rect != lastClip || bounds != lastClipBounds else { return }
         lastClip = rect
+        lastClipBounds = bounds
+        if !bounds.isEmpty, !rect.isNull, !rect.isEmpty, rect.insetBy(dx: -0.5, dy: -0.5).contains(bounds) {
+            if layer?.mask != nil { layer?.mask = nil }
+            return
+        }
         if layer?.mask == nil { layer?.mask = CAShapeLayer() }
         if let mask = layer?.mask as? CAShapeLayer {
             mask.frame = bounds
@@ -940,6 +1355,19 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         if pressedPointer != nil, sourceID == nil, NSEvent.pressedMouseButtons & 0b11 == 0 { pressedID = nil; pressedPointer = nil }
         // targetTimestamp 可指向下一显示帧，只能驱动画面插值；拖叠按真实时间算指针速度。
         let interactionTime = ProcessInfo.processInfo.systemUptime
+        if isResizing {
+            // 松手事件丢了（例如切换桌面）也要结束。
+            if NSEvent.pressedMouseButtons & 1 != 0 { resizeSawButton = true } else if resizeSawButton { endResize() }
+        }
+        if let until = anticipatedMinimizationUntil, interactionTime >= until { anticipatedMinimizationUntil = nil }
+        if ghostHideFrames > 0 {
+            ghostHideFrames -= 1
+            if ghostHideFrames == 0 { ghostPanel?.orderOut(nil) }
+        }
+        for (id, until) in arriving where interactionTime >= until {
+            arriving.removeValue(forKey: id)
+            if sourceID != id, icons[id]?.alphaValue != 1 { icons[id]?.alphaValue = 1 }
+        }
         if sourceID != nil {
             dragPoint = pointer
             updateIntent(at: pointer, time: interactionTime)
@@ -947,15 +1375,18 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
             if NSEvent.pressedMouseButtons & 1 != 0 { hardwareDragObservedDown = true }
             else if hardwareDragObservedDown, interactionTime - lastDragEvent > 0.08 { finishDrag(at: pointer, cancelled: false) }
         } else if externalDrag { updateIntent(at: dragPoint, time: interactionTime) }
-        let inside = containsScreenPoint(screenPoint)
-        let hot = activeGroupID ?? (inside ? DockMotionLayout.hitTest(pointer, frames: presented, orderedIDs: items.map(\.id), expansion: 5) : nil)
+        let inside = containsBarPoint(screenPoint)
+        let hot = activeGroupID ?? (inside && !isResizing && !separatorContains(pointer) ? DockMotionLayout.hitTest(pointer, frames: presented, orderedIDs: items.map(\.id), expansion: 5) : nil)
         hotID = hot
         let hovered = isDragging || observedMenu != nil || activeGroupID != nil ? nil : hot
         if hovered != reportedHover { reportedHover = hovered; Self.onHoverChanged?(hovered) }
         var magnificationPointer: CGPoint?
-        if !isDragging {
+        // 拖分隔线时整条栏不放大，尺寸变化直接跟手。
+        if !isDragging, !isResizing {
             if let pressedPointer { magnificationPointer = pressedPointer }
             else if inside { magnificationPointer = pointer }
+            // 指针移到窗口预览上：应用栏保持刚才的放大，玻璃和图标都不挪。
+            else if !menuClosing, grownPanel?.growthFollowsHover == true, panelScreenRect.contains(screenPoint) { magnificationPointer = lastMagnificationPointer }
         }
         // 原生实测：栏内位置立即跟手；放大程度在移入时约 120ms、移出时约 110ms 内缓入缓出。
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -965,7 +1396,9 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         if let magnificationPointer { lastMagnificationPointer = magnificationPointer }
         // 菜单开着、分组展开时放大量与布局一起冻结。否则指针移到菜单上时放大量照常衰减，关菜单那一帧布局按衰减后的放大量重算，
         // 图标先猛地缩小再长回来，看起来一闪（10-23 逐帧实测关菜单一帧内 62 → 57 点）。
-        if menuSnapshot != nil || activeGroupSnapshot != nil {}
+        // 拖动期间布局用开始拖动时冻结的放大尺寸，放大量也保持不退；否则松手时从 0 重新放大，整条栏先缩一下再长回来
+        // （12-20 逐帧记录：松手后底板先缩约 15 点、约 0.1 秒后长回）。
+        if menuSnapshot != nil || activeGroupSnapshot != nil || isDragging {}
         else if reduce { magnifyAmount = target }
         else if target > magnifyAmount { magnifyAmount = min(1, magnifyAmount + CGFloat(delta / 0.12)) }
         else if target < magnifyAmount { magnifyAmount = max(0, magnifyAmount - CGFloat(delta / 0.11)) }
@@ -974,10 +1407,13 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         // 关菜单、收起分组后约 0.2 秒内从冻结的布局缓到当前目标（与指针移出栏时同样的缓动），不在一帧里跳过去；之后恢复放大即时跟手。
         let easingOutOfFreeze = layoutReleasedAt.map { interactionTime - $0 < 0.2 } ?? false
         if !easingOutOfFreeze { layoutReleasedAt = nil }
-        let fraction: CGFloat = reduce || (!easingOutOfFreeze && !groupSettling && (magnifying || target == 1)) ? 1 : CGFloat(1 - exp(-delta / 0.045))
+        if menuSettleFraction != nil { menuSettleFraction = reduce ? 1 : CGFloat(1 - exp(-delta / 0.045)) }
+        let fraction: CGFloat = reduce || isResizing || (!easingOutOfFreeze && !groupSettling && (magnifying || target == 1)) ? 1 : CGFloat(1 - exp(-delta / 0.045))
         let geometryMoving = installSnapshot(pointer: magnifying ? lastMagnificationPointer : nil, fraction: fraction, time: time,
                                              metrics: magnifying ? effective : metrics)
             || (magnifyAmount > 0 && magnifyAmount < 1)
+        let landed = advanceLanding(delta: delta)
+        let menuMoving = advanceGrownMenu(delta: delta, reduceMotion: reduce) || landed
         for (id, view) in icons {
             // 分组展开后角标已显示在组内成员上，栏上的分组角标先隐去。
             view.badgeSuppressed = id == activeGroupID
@@ -999,35 +1435,81 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
             } else { onHint?(nil, .zero) }
         } else if observedMenu == nil, let hot, let item = items.first(where: { $0.id == hot }), let rect = screenRect(for: hot) {
             onHint?(item.name, rect)
+        } else if let button = endTray.hovered, namesEndButton {
+            // 只有图标的按钮，停上去写出名字。
+            onHint?(button.title, window.convertToScreen(endTray.convert(button.frame, to: nil)))
         } else { onHint?(nil, .zero) }
-        return geometryMoving || needsContinuousFrames
+        return geometryMoving || menuMoving || needsContinuousFrames
     }
 
     @discardableResult
     private func installSnapshot(pointer: CGPoint?, fraction: CGFloat, time: TimeInterval, metrics override: DockMotionMetrics? = nil) -> Bool {
         if activeGroupSnapshot != nil, activeGroupBounds != bounds { lockGroupLayout() }
+        let now = ProcessInfo.processInfo.systemUptime
         let retained = menuSnapshot ?? mergeSnapshot ?? (isDragging ? nil : activeGroupSnapshot)
+        let anticipatingSlot = sourceID == nil && !externalDrag && anticipatedMinimizationUntil != nil
+        let effectiveGap = dragGap ?? (anticipatingSlot ? (items.firstIndex(where: { $0.id.hasPrefix("file:") || $0.id == "system:trash" }) ?? items.count) : nil)
         let snapshot = DockMotionLayout.snapshot(
             items: motion, in: bounds, position: position, metrics: override ?? metrics,
             pointer: pointer, retainedSnapshot: retained,
-            draggedID: sourceID, insertionGap: dragGap, preservedSizes: dragSizes)
+            draggedID: sourceID, insertionGap: effectiveGap,
+            placeholderRegionAfter: dragGap == nil && anticipatingSlot,
+            preservedSizes: dragSizes)
         // 菜单与合并快照需原地冻结；分组展开快照重算后（条目增减、拖动结束）平滑过去。
-        let layoutFraction: CGFloat = retained == nil || (menuSnapshot == nil && mergeSnapshot == nil) ? fraction : 1
+        let layoutFraction: CGFloat = retained == nil || (menuSnapshot == nil && mergeSnapshot == nil) ? fraction : (menuSnapshot != nil ? menuSettleFraction ?? 1 : 1)
         var moving = false
-        backdropRect = backdropRect.isEmpty ? snapshot.background : DockMotionLayout.interpolated(backdropRect, toward: snapshot.background, fraction: layoutFraction)
-        if frameDistance(backdropRect, snapshot.background) < 0.08 { backdropRect = snapshot.background } else { moving = true }
-        if backdrop.frame != backdropRect { backdrop.frame = backdropRect }
+        // 松手落位：按从第一帧起经过的时间取减速曲线上的进度，起点是松手那一刻的位置，终点是当前布局。
+        var settled: CGFloat?
+        if let current = settle {
+            if isDragging || retained != nil { settle = nil }
+            else {
+                // 每帧最多推进一帧（1/60 秒）的时间：松手后主线程忙、某帧来晚了，动画只是稍停，不会一下跳过一段。
+                let elapsed = current.elapsed + (current.last.map { min(1.0 / 60, max(0, time - $0)) } ?? 0)
+                settle?.last = time; settle?.elapsed = elapsed
+                let progress = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : min(1, elapsed / Self.settleDuration)
+                if progress >= 1 { settle = nil } else { settled = 1 - pow(1 - CGFloat(progress), 3) }
+            }
+        }
+        if let settled, let current = settle {
+            backdropRect = DockMotionLayout.interpolated(current.backdrop, toward: snapshot.background, fraction: settled)
+            moving = true
+        } else {
+            backdropRect = backdropRect.isEmpty ? snapshot.background : DockMotionLayout.interpolated(backdropRect, toward: snapshot.background, fraction: layoutFraction)
+            if frameDistance(backdropRect, snapshot.background) < 0.08 { backdropRect = snapshot.background } else { moving = true }
+        }
+        // 显示外框按像素对齐：布局算出的背景宽度不是整像素，边缘一列只盖住一半；原生的边缘是整像素（12-19 垫纯色实测）。
+        // 命中测试和拖放判断仍用未对齐的 backdropRect。
+        let alignedBackdrop = backingAlignedRect(backdropRect, options: .alignAllEdgesNearest)
+        if backdrop.frame != alignedBackdrop { backdrop.frame = alignedBackdrop }
         separators = snapshot.separators
         placeholder = snapshot.placeholder
         for (id, rect) in snapshot.frames {
-            var baseFrame = DockMotionLayout.interpolated(layoutFrames[id] ?? rect, toward: rect, fraction: layoutFraction)
-            if frameDistance(baseFrame, rect) < 0.08 { baseFrame = rect } else { moving = true }
+            var baseFrame: CGRect
+            if let settled, let current = settle {
+                baseFrame = DockMotionLayout.interpolated(current.start[id] ?? rect, toward: rect, fraction: settled)
+                moving = true
+            } else {
+                baseFrame = DockMotionLayout.interpolated(layoutFrames[id] ?? rect, toward: rect, fraction: layoutFraction)
+                if frameDistance(baseFrame, rect) < 0.08 { baseFrame = rect } else { moving = true }
+            }
             layoutFrames[id] = baseFrame
             var frame = baseFrame
             if retained == nil, let until = launching[id], time < until, visualSettings.animateLaunching, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 let phase = (until - time) * 8
                 let lift = abs(sin(phase)) * min(12, metrics.iconSize * 0.25)
                 switch position { case .bottom: frame.origin.y += lift; case .left: frame.origin.x += lift; case .right: frame.origin.x -= lift }
+            }
+            if let until = arriving[id], now < until, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let raw = max(0, min(1, 1 - CGFloat((until - now) / Self.arrivalDuration)))
+                let inv = 1 - raw
+                let eased = 1 - inv * inv * inv
+                let scale = 0.52 + 0.48 * eased
+                frame = frame.insetBy(dx: frame.width * (1 - scale) / 2, dy: frame.height * (1 - scale) / 2)
+                let alpha = min(1, max(0.05, raw * 1.35))
+                if let icon = icons[id], abs(icon.alphaValue - alpha) > 0.01 { icon.alphaValue = alpha }
+                moving = true
+            } else if sourceID != id, landingSource != id, !awaitingArtwork.contains(id), let icon = icons[id], icon.alphaValue != 1 {
+                icon.alphaValue = 1
             }
             presented[id] = frame
             if let icon = icons[id], icon.frame != frame { icon.frame = frame }
@@ -1100,9 +1582,9 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         guard sourceID == nil, canMove(icon.item.id), presented[icon.item.id] != nil, let window else { return }
         dragSizes = layoutFrames.mapValues(\.width)
         mergeSnapshot = nil
-        sourceID = icon.item.id; isDragging = true; externalDrag = false
+        sourceID = icon.item.id; isDragging = true; externalDrag = false; settle = nil; ghostHideFrames = 0
         dragGap = items.firstIndex(where: { $0.id == icon.item.id }) ?? 0
-        dragSize = originalFrame.width; dragStarted = ProcessInfo.processInfo.systemUptime
+        dragGhostSize = originalFrame.size; dragStarted = ProcessInfo.processInfo.systemUptime
         lastDragEvent = dragStarted
         hardwareDragObservedDown = NSEvent.pressedMouseButtons & 1 != 0
         grabOffset = CGPoint(x: originalPoint.x - originalFrame.minX, y: originalPoint.y - originalFrame.minY)
@@ -1151,7 +1633,10 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
             let candidateGap = DockMotionLayout.insertionGap(point: point, items: motion, frames: presented, position: position, excluding: sourceID)
             let firstFile = items.firstIndex(where: { $0.section == .files }) ?? items.count
             let firstMovable = items.first?.id == Self.finderID ? 1 : 0
-            if sourceID.flatMap({ id in items.first(where: { $0.id == id }) })?.section == .files {
+            if sourceID?.hasPrefix("module:") == true {
+                // 小组件可以放到 App 之间，也可以放回分隔线右侧。
+                dragGap = max(firstMovable, min(items.count, candidateGap))
+            } else if sourceID.flatMap({ id in items.first(where: { $0.id == id }) })?.section == .files {
                 dragGap = max(firstFile, min(items.count, candidateGap))
             } else { dragGap = max(firstMovable, min(firstFile, candidateGap)) }
         }
@@ -1167,13 +1652,34 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         let remove = outsideForRemoval
         let inside = DockMotionLayout.distanceOutside(point, rect: backdropRect) < 35
         let landing = !cancelled && (panelTarget != nil || (!remove && inside && target != nil))
+        // 排到新位置、取消或松在栏外附近（不移出）时，图标从浮动图标所在处滑进它的位置，和原生 Dock 一样落回去。
+        var settleFrom: CGRect?
+        if !landing, cancelled || !remove, let ghostPanel, ghostPanel.isVisible, let window {
+            var frame = convert(window.convertFromScreen(ghostPanel.frame), from: nil)
+            frame.origin.x = min(max(frame.minX, bounds.minX), bounds.maxX - frame.width)
+            frame.origin.y = min(max(frame.minY, bounds.minY), bounds.maxY - frame.height)
+            settleFrom = frame
+        }
         sourceID = nil; isDragging = false; outsideForRemoval = false; dragGap = nil
         dragSizes.removeAll()
         mergeIntent.reset()
         if !landing {
             mergeSnapshot = nil
-            ghostPanel?.orderOut(nil)
-            icons[source]?.alphaValue = 1
+            if settleFrom == nil {
+                ghostPanel?.orderOut(nil)
+                icons[source]?.alphaValue = 1
+            }
+        }
+        defer {
+            if let settleFrom {
+                // 新顺序已经装好（重排是同步的）：图标从浮动图标处出发，和其余图标一起滑到新布局。
+                var start = layoutFrames
+                start[source] = settleFrom
+                layoutFrames[source] = settleFrom
+                settle = (start, backdropRect, nil, 0)
+                ghostHideFrames = 2
+                onNeedsFrames?()
+            }
         }
         onHint?(nil, .zero)
         onDragState?(true, false)
@@ -1188,6 +1694,9 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         else if inside { onReorder?(source, gap) }
     }
 
+    /// 正飞进分组面板的图标：到位之前原位保持隐藏。
+    private var landingSource: String?
+
     /// 拖进展开的分组面板：拖动图标飞进面板让出的空位，到位后再加入分组，新成员就出现在这个位置。
     private func landInGroupPanel(source: String, target: String) {
         guard let ghostPanel, ghostPanel.isVisible, let landing = Self.groupIncomingLanding?() else {
@@ -1195,6 +1704,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
             onMerge?(source, target)
             return
         }
+        landingSource = source
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.22
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0, 0.2, 1)
@@ -1202,6 +1712,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.landingSource = nil
                 self.mergeSnapshot = nil
                 self.onMerge?(source, target)
                 ghostPanel.orderOut(nil)
@@ -1259,7 +1770,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
             ghostPanel = panel; ghostView = view
         }
         ghostView?.image = image
-        ghostPanel?.setContentSize(CGSize(width: dragSize, height: dragSize))
+        ghostPanel?.setContentSize(dragGhostSize)
         if window?.isVisible == true { ghostPanel?.orderFrontRegardless() }
     }
 
@@ -1268,10 +1779,27 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         ghostPanel?.setFrameOrigin(CGPoint(x: screenPoint.x - grabOffset.x, y: screenPoint.y - grabOffset.y))
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? { makeMenu(id: "system:settings") }
+    /// 栏的空白处（右键、Control 点按）：菜单从点的位置长出来；长不出来时（左右应用栏等）交给系统弹出。
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let id = "system:settings"
+        var sliding = false
+        if let open = grownMenu, !menuClosing {
+            if open.id == id { closeGrownMenu(); return nil }
+            finishGrownSession(open)
+            sliding = true
+        }
+        blankCenter = convert(event.locationInWindow, from: nil).x
+        guard let menu = makeMenu(id: id) else { closeGrownMenu(); return nil }
+        canGrowCurrent = canGrow(menu)
+        if canGrowCurrent { presentGrownMenu(menu, for: id, sliding: sliding); return nil }
+        if sliding { menuClosing = true; beginClosingMotion() }
+        return menu
+    }
+    override func rightMouseDragged(with event: NSEvent) { _ = trackMenuPress(at: NSEvent.mouseLocation) }
+    override func rightMouseUp(with event: NSEvent) { if !releaseMenuPress(at: NSEvent.mouseLocation) { super.rightMouseUp(with: event) } }
     func makeMenu(id: String) -> NSMenu? {
+        canGrowCurrent = false
         let menu = onContext?(id)
-        menuID = id
         forwardedMenuDelegate = menu?.delegate
         menu?.delegate = self
         return menu
@@ -1288,25 +1816,28 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     /// 松开建组后拖动图标正飞入目标格；期间布局保持进入目标时冻结的样子。
     private var mergeCommit: (source: String, target: String)?
 
+    /// 右键时直接展开面板、不弹菜单的条目（废纸篓）；返回 true 表示已处理。由应用控制器设置。
+    static var opensPanelInsteadOfMenu: ((String) -> Bool)?
+    /// 指针停在小组件上滚动（声音调音量）。由应用控制器设置。
+    static var scrolledModule: ((String, Double) -> Void)?
+
     func showMenu(for id: String) { presentMenu(for: id) }
 
-    /// 与原生 Dock 一致：菜单出现在图标外侧（底部 Dock 时在图标上方），用系统弹出框承载，箭头指向图标。
-    /// 含子菜单的菜单（栏空白处的设置）仍用系统菜单，出现在图标上方、左右居中。
+    /// 与原生 Dock 一致：菜单出现在图标外侧（底部 Dock 时在图标上方），带箭头指向图标（见 DockMenuPopover）。
     private func presentMenu(for id: String) {
-        guard let menu = makeMenu(id: id), let icon = icons[id] else { return }
-        let bounds = icon.bounds
-        guard !menu.items.contains(where: \.hasSubmenu) else {
-            let size = menu.size, gap: CGFloat = 8
-            // popUp 的位置是菜单左上角（图标坐标，y 向上）。
-            let topLeft: CGPoint
-            switch position {
-            case .bottom: topLeft = CGPoint(x: bounds.midX - size.width / 2, y: bounds.maxY + gap + size.height)
-            case .left: topLeft = CGPoint(x: bounds.maxX + gap, y: bounds.midY + size.height / 2)
-            case .right: topLeft = CGPoint(x: bounds.minX - gap - size.width, y: bounds.midY + size.height / 2)
-            }
-            menu.popUp(positioning: nil, at: topLeft, in: icon)
-            return
+        if Self.opensPanelInsteadOfMenu?(id) == true { closeGrownMenu(); return }
+        // 再次右键同一个图标收起菜单；换一个图标时玻璃直接滑过去。
+        var sliding = false
+        if let open = grownMenu, !menuClosing {
+            if open.id == id { closeGrownMenu(); return }
+            finishGrownSession(open)
+            sliding = true
         }
+        guard let menu = makeMenu(id: id), let icon = icons[id] else { closeGrownMenu(); return }
+        canGrowCurrent = canGrow(menu)
+        if canGrowCurrent { presentGrownMenu(menu, for: id, sliding: sliding); return }
+        if sliding { menuClosing = true; beginClosingMotion() }
+        let bounds = icon.bounds
         // 箭头尖端落在矩形边上；向外放 3 点，尖端离图标约 3 点。
         let rect: CGRect, edge: NSRectEdge
         switch position {
@@ -1314,14 +1845,495 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         case .left: rect = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width + 3, height: bounds.height); edge = .maxX
         case .right: rect = CGRect(x: bounds.minX - 3, y: bounds.minY, width: bounds.width + 3, height: bounds.height); edge = .minX
         }
-        menuWillOpen(menu)
+        // 本视图是菜单的委托，打开、关闭由 DockMenuPopover 照系统菜单的方式通知。
         let byPress = NSEvent.pressedMouseButtons != 0
-        DockMenuPopover.shared.show(menu, from: icon, rect: rect, edge: edge, byPress: byPress, keyboard: false) { [weak self] in
-            self?.menuDidClose(menu)
-        }
+        DockMenuPopover.shared.show(menu, from: icon, rect: rect, edge: edge, byPress: byPress, keyboard: false)
     }
+    // MARK: 从玻璃里长出的菜单
+
+    private func openMenuContains(_ point: CGPoint) -> Bool { !menuClosing && grownMenu?.contains(point) == true }
+
+    /// 只有底部应用栏的自建玻璃能长出菜单；太高或比应用栏还宽的菜单仍用系统菜单。
+    private func canGrow(_ menu: NSMenu) -> Bool {
+        guard position == .bottom, backdrop is DockGlassBackdropView, menu.numberOfItems > 0,
+              let window, window.isVisible, let screen = window.screen else { return false }
+        let probe = DockGrownMenu(id: "", menu: menu), full = probe.fullSize
+        return probe.size.width + 8 <= backdropRect.width && full.width + 60 < screen.frame.width && full.height + 120 < screen.frame.height
+    }
+
+    private func presentGrownMenu(_ menu: NSMenu, for id: String, sliding: Bool) {
+        let previous = grownMenu
+        let idle = previous == nil && grownPanel == nil
+        evictPanel()
+        menuWillOpen(menu)
+        if sliding {
+            // 指针已在新图标上：放大跟着换过去。
+            var restingPointer = pointer
+            if let frame = presented[id], !frame.insetBy(dx: -4, dy: -8).contains(pointer) { restingPointer = CGPoint(x: frame.midX, y: frame.midY) }
+            menuSnapshot = DockMotionLayout.snapshot(items: motion, in: bounds, position: position, metrics: magnifiedMetrics(magnifyAmount), pointer: magnifyAmount > 0 ? restingPointer : nil)
+            menuSettleFraction = 0
+        }
+        let grown = DockGrownMenu(id: id, menu: menu)
+        grown.onActivate = { [weak self, weak grown] item in
+            guard let self, let grown, self.grownMenu === grown, !self.menuClosing, !grown.performKeepingOpen(item) else { return }
+            self.closeGrownMenu()
+            DockGrownMenu.perform(item)
+        }
+        grown.onResize = { [weak self, weak grown] in
+            guard let self, self.grownMenu === grown else { return }
+            self.reserveMenuHeadroom(); self.onNeedsFrames?()
+        }
+        (menu as? ShelfApplicationMenu)?.onItemsChanged = { [weak self, weak grown] in
+            guard let self, let grown, self.grownMenu === grown, !self.menuClosing else { return }
+            grown.reload(); self.reserveMenuHeadroom(); self.onNeedsFrames?()
+        }
+        previous?.clip.removeFromSuperview()
+        grownMenu = grown; menuClosing = false
+        Self.surfaceWithMenu = self
+        addSubview(grown.clip)
+        openGrowth(from: growthCenter(id) ?? backdropRect.midX, idle: idle)
+        motionGrowth.resize(to: grownTarget(grown).height)
+        reserveMenuHeadroom()
+        installMenuMonitors()
+        setAccessibilityChildren(items.compactMap { icons[$0.id] } + [grown.clip.subviews.first].compactMap { $0 })
+        onNeedsFrames?()
+    }
+
+    /// 玻璃对准的图标中线。图标在玻璃收起途中没了（退出没固定的应用）就用它最后的位置，不往应用栏中间滑。
+    private func growthCenter(_ id: String) -> CGFloat? {
+        if id == "system:settings" { return blankCenter }
+        return presented[id]?.midX ?? departedGrowth.flatMap { $0.id == id ? $0.midX : nil }
+    }
+
+    /// 内容正对图标；两端的图标上伸出应用栏端头，免得看着像旁边图标的，应用栏的玻璃跟着加宽，连成一整块。
+    /// 离端头 20 点左右以内就与端头对齐，不留小豁口；屏幕边上伸到放得下为止。
+    private func growthMinX(_ wanted: CGFloat, width: CGFloat) -> CGFloat {
+        let bar = backdrop.frame
+        func inset(_ gap: CGFloat, room: CGFloat) -> CGFloat {
+            if gap > 20 { return gap }
+            return gap > -22 ? 0 : max(-max(0, room), gap)
+        }
+        let left = wanted - bar.minX, right = bar.maxX - wanted - width
+        if left <= right { return bar.minX + inset(left, room: bar.minX - bounds.minX - 8) }
+        return bar.maxX - width - inset(right, room: bounds.maxX - bar.maxX - 8)
+    }
+
+    /// 面板停稳后伸出端头多出来的那一截；没伸出时为 nil。
+    private func endSlot(minX: CGFloat, maxX: CGFloat) -> CGRect? {
+        let bar = backdrop.frame, left = bar.minX - minX, right = maxX - bar.maxX
+        guard max(left, right) > 0 else { return nil }
+        return CGRect(x: left > right ? minX : bar.maxX, y: bar.minY, width: max(left, right), height: bar.height)
+    }
+    private static func endRoom(_ buttons: [GlassOptionButton]) -> CGFloat { DockEndTray.width(of: buttons) + DockEndTray.margin * 2 - 4 }
+
+    /// 这么宽的面板停稳后，端头外的留白放不放得下这些按钮。
+    func hasEndRoom(for buttons: [GlassOptionButton], id: String, width: CGFloat) -> Bool {
+        guard !buttons.isEmpty, let center = growthCenter(id) else { return false }
+        let width = min(width, backdrop.frame.width), minX = growthMinX(center - width / 2, width: width)
+        return (endSlot(minX: minX, maxX: minX + width)?.width ?? 0) >= Self.endRoom(buttons)
+    }
+
+    /// 菜单要多宽，端头外才放得下它的按钮；屏幕边上放不下时为 0。
+    private func endWidth(_ menu: DockGrownMenu) -> CGFloat {
+        let buttons = menu.endButtons
+        guard !buttons.isEmpty, let center = growthCenter(menu.id) else { return 0 }
+        let bar = backdrop.frame, edge = min(center - bar.minX, bar.maxX - center)
+        let width = ceil((edge + Self.endRoom(buttons)) * 2)
+        return width <= 420 && hasEndRoom(for: buttons, id: menu.id, width: width) ? width : 0
+    }
+
+    /// 每帧把按钮放进加宽的那一截；放不下、没有按钮时撤掉。
+    private func placeEndTray(_ buttons: [GlassOptionButton], minX: CGFloat, maxX: CGFloat, column: CGRect) {
+        let bar = backdrop.frame, slot = endSlot(minX: minX, maxX: maxX)
+        let shown = slot.map { $0.minX < bar.minX ? CGRect(x: column.minX, y: bar.minY, width: max(0, bar.minX - column.minX), height: bar.height)
+            : CGRect(x: bar.maxX, y: bar.minY, width: max(0, column.maxX - bar.maxX), height: bar.height) } ?? .zero
+        // 悬停出来的预览开着时，指针移到那一截上仍算离开应用栏。
+        widened = grownPanel?.growthFollowsHover == true ? .zero : shown
+        guard let slot, !buttons.isEmpty, slot.width >= Self.endRoom(buttons) else { removeEndTray(); return }
+        if endTray.superview !== self {
+            addSubview(endTray)
+            setAccessibilityChildren((accessibilityChildren() ?? []) + buttons)
+        }
+        // 图标四周本来就空着几点，按看得见的留白居中。
+        let inset = (bar.height - metrics.iconSize) / 4
+        let seen = CGRect(x: slot.minX < bar.minX ? slot.minX : slot.minX - inset, y: slot.minY, width: slot.width + inset, height: slot.height)
+        let covered = slot.width > 0 ? min(1, max(0, shown.width / slot.width * 2 - 1)) : 1
+        endTray.place(buttons, slot: seen, visible: slot.minX < bar.minX ? CGRect(x: shown.minX, y: shown.minY, width: shown.width + inset, height: shown.height)
+                      : CGRect(x: shown.minX - inset, y: shown.minY, width: shown.width + inset, height: shown.height), alpha: growthAlpha * covered)
+    }
+
+    private func removeEndTray() {
+        guard endTray.superview === self else { return }
+        endTray.hover(at: nil); endTray.removeFromSuperview()
+    }
+
+    var namesEndButton: Bool { endTray.hovered?.isSymbol == true }
+
+    func hoverEndTray(at screenPoint: CGPoint) {
+        guard endTray.superview === self, let window else { return }
+        let old = endTray.hovered
+        endTray.hover(at: menuClosing ? nil : convert(window.convertPoint(fromScreen: screenPoint), from: nil))
+        if old !== endTray.hovered { onNeedsFrames?() }
+    }
+
+    /// 停稳后的位置：以图标为中心，见 growthMinX。
+    private func grownTarget(_ menu: DockGrownMenu) -> (minX: CGFloat, maxX: CGFloat, height: CGFloat, foot: CGFloat, main: ClosedRange<CGFloat>, side: CGFloat?) {
+        if !menuClosing { menu.minimumWidth = endWidth(menu) }
+        let bar = backdrop.frame, width = min(menu.size.width, bar.width)
+        let center = growthCenter(menu.id) ?? bar.midX, scale = window?.backingScaleFactor ?? 2
+        let minX = growthMinX(((center - width / 2) * scale).rounded() / scale, width: width)
+        // 放大的图标会高出应用栏上沿，菜单最后一行从图标上方开始。
+        let icons = presented.values.filter { $0.maxX > minX && $0.minX < minX + width }.map(\.maxY).max() ?? bar.maxY
+        let foot = max(DockGrownMenu.padding, (icons - bar.maxY + 6).rounded())
+        let maxX = minX + width, side = menu.sideWidth
+        guard side > 0 else { return (minX, maxX, menu.size.height + DockGrownMenu.padding + foot, foot, minX...maxX, nil) }
+        // 子项向右展开，菜单本身不动；右边屏幕放不下才向左。离端头很近时加宽到与端头对齐（同 growthMinX）。
+        func extra(_ gap: CGFloat) -> CGFloat { gap >= 0 && gap < 20 ? gap : 0 }
+        let rightExtra = extra(bar.maxX - maxX - side), leftExtra = extra(minX - side - bar.minX)
+        let left = maxX + side + rightExtra > bounds.maxX - 8 && minX - side - leftExtra >= bounds.minX + 8
+        let added = left ? leftExtra : rightExtra
+        let from = left ? minX - side - added : minX, to = left ? maxX : maxX + side + added
+        menu.placeSide(left: left, extra: added)
+        return (from, to, menu.fullColumnHeight + DockGrownMenu.padding + foot, foot, minX...maxX, menu.sideHeight.map { $0 + foot })
+    }
+
+    private func reserveMenuHeadroom() {
+        guard let menu = grownMenu else { return }
+        reserveHeadroom(menu.fullColumnHeight + 60)
+    }
+
+    /// 多留一点给弹簧过冲；按 40 点一档取整，内容增减一两行时不用再改窗口。开着时只加不减：玻璃正从更高处滑下来，窗口先变矮会切掉它。
+    private func reserveHeadroom(_ height: CGFloat) {
+        let top = backdropRect.maxY + height * DockGlassMotion.headroom
+        reservedHeadroom = max(reservedHeadroom, ceil(max(0, top - bounds.height) / 40) * 40)
+        onMenuHeadroom?(reservedHeadroom)
+    }
+
+    /// 玻璃从图标上方鼓起；已经有一块时从它现在的位置接着变。
+    private func openGrowth(from center: CGFloat, idle: Bool, fresh: Bool = true) {
+        // 换成别的菜单或面板时，台阶往上补齐，不突然消失。
+        if idle { sideStep = nil } else { sideStep?.height.stiffness = 700; sideStep?.height.damping = 53 }
+        settleLanding()
+        motionGrowth.open(center: center, idle: idle, fresh: fresh)
+    }
+
+    private func settleLanding() {
+        guard landing != nil else { return }
+        landing = nil
+        (backdrop as? DockGlassBackdropView)?.dent = nil
+    }
+
+    /// 收到底后栏边弹的那一下。返回还在不在动。
+    private func advanceLanding(delta: TimeInterval) -> Bool {
+        guard landing != nil, let glass = backdrop as? DockGlassBackdropView else { return false }
+        guard landing?.step(delta) == true else { settleLanding(); return true }
+        glass.dent = landing
+        return true
+    }
+
+    /// 推进一帧玻璃，返回此刻长出的部分；收完时返回 nil。
+    private func stepGrowth(minX: CGFloat, maxX: CGFloat, height: CGFloat, glass: DockGlassBackdropView,
+                            main: ClosedRange<CGFloat>? = nil, side: CGFloat? = nil,
+                            delta: TimeInterval, reduceMotion: Bool) -> (column: CGRect, radius: CGFloat)? {
+        let bar = glass.frame
+        guard motionGrowth.step(minX: minX, maxX: maxX, height: height, closing: menuClosing, straight: side != nil || sideStep != nil,
+                                delta: delta, reduceMotion: reduceMotion) else {
+            if !reduceMotion {
+                landing = DockGlassDent(minX: max(0, minX - bar.minX), maxX: min(bar.width, maxX - bar.minX), barWidth: bar.width,
+                                        corner: glass.cornerRadius * 1.6, speed: -motionGrowth.height.velocity)
+            }
+            return nil
+        }
+        let current = max(0, motionGrowth.height.value)
+        // 从伸出端头的样子收回来时也一路滑回，不跳。
+        let left = minX < bar.minX || motionGrowth.left.value < bar.minX - 8
+            ? max(bounds.minX, bar.minX - DockGlassMotion.overhang(bar.minX - motionGrowth.left.value, height: current, full: height)) : max(bar.minX, motionGrowth.left.value)
+        let far = max(left + 20, motionGrowth.right.value)
+        let right = maxX > bar.maxX || motionGrowth.right.value > bar.maxX + 8
+            ? min(bounds.maxX, bar.maxX + DockGlassMotion.overhang(far - bar.maxX, height: current, full: height)) : min(bar.maxX, far)
+        // 菜单与面板互相切换时，亮度处理的范围也慢慢过渡。
+        let span: CGFloat = grownMenu == nil ? 36 : 100
+        toneSpan = reduceMotion || current < 1 ? span : toneSpan + (span - toneSpan) * CGFloat(1 - exp(-delta / 0.06))
+        if abs(toneSpan - span) < 0.5 { toneSpan = span }
+        var growth = DockGlassGrowth(minX: left - bar.minX, maxX: right - bar.minX, height: current, toneSpan: toneSpan)
+        stepSide(main: main, target: side, height: height, left: left, right: right, delta: delta, reduceMotion: reduceMotion)
+        if let step = sideStep {
+            let from = max(left, step.minX), to = min(right, step.maxX), low = min(current, max(1, step.height.value))
+            if to - from > 44, current - low > 0.75 {
+                growth.height = low
+                growth.tower = .init(minX: from - bar.minX, maxX: to - bar.minX, height: current, opensRight: step.opensRight)
+            }
+        }
+        if sideStep == nil { (growth.waistLeft, growth.waistRight) = motionGrowth.waist(in: bar.minX...bar.maxX) }
+        glass.growth = growth
+        let shape = DockGlassGrownShape(bar: glass.bounds, growth: growth)
+        return (CGRect(x: left, y: bar.maxY, width: right - left, height: current), shape.towerRadius)
+    }
+
+    /// 子项那一段的高度：刚展开时直接就位（宽度还是零，看不出），换一组子项时滑过去；菜单换成别的内容时往上补齐。
+    private func stepSide(main: ClosedRange<CGFloat>?, target: CGFloat?, height: CGFloat, left: CGFloat, right: CGFloat, delta: TimeInterval, reduceMotion: Bool) {
+        if let main, let target {
+            if sideStep == nil { sideStep = (.init(value: target, target: target), main.lowerBound, main.upperBound, motionGrowth.right.target > main.upperBound + 1) }
+            sideStep?.height.target = target; sideStep?.height.stiffness = 462; sideStep?.height.damping = 34
+            sideStep?.minX = main.lowerBound; sideStep?.maxX = main.upperBound; sideStep?.opensRight = motionGrowth.right.target > main.upperBound + 1
+        }
+        guard let step = sideStep else { return }
+        let replaced = main.map { abs($0.lowerBound - step.minX) > 1 || abs($0.upperBound - step.maxX) > 1 } ?? true
+        if target == nil, !menuClosing, replaced { sideStep?.height.target = height + 8 }
+        if reduceMotion { sideStep?.height.jump(to: step.height.target) } else { sideStep?.height.step(delta) }
+        guard target == nil, !menuClosing else { return }
+        let folded = left >= step.minX - 0.5 && right <= step.maxX + 0.5
+        if replaced ? (sideStep?.height.value ?? 0) >= motionGrowth.height.value : folded { sideStep = nil }
+    }
+    /// 内容此刻的不透明度。
+    private var growthAlpha: CGFloat {
+        let waist = sideStep == nil ? motionGrowth.waist(in: backdrop.frame.minX...backdrop.frame.maxX) : (0, 0)
+        return motionGrowth.contentAlpha(waist: max(waist.0, waist.1))
+    }
+    private var growthSettled: Bool { motionGrowth.settled && motionGrowth.reveal >= 1 && sideStep?.height.settled != false }
+
+    // MARK: 从玻璃里长出的面板
+
+    /// 只有底部应用栏的自建玻璃能长出面板；比应用栏还宽的单独弹出。
+    func canGrowPanel(width: CGFloat) -> Bool {
+        position == .bottom && backdrop is DockGlassBackdropView && window?.isVisible == true && width + 8 <= backdropRect.width
+    }
+
+    /// 应用栏上方放得下多高的内容。
+    var maximumGrowthHeight: CGFloat {
+        guard let window, let screen = window.screen else { return 560 }
+        let top = window.convertToScreen(convert(backdropRect, to: nil)).maxY
+        return max(160, screen.visibleFrame.maxY - top - 40)
+    }
+
+    /// 长出面板；rides 表示接在已展开的分组上面。已经是它时只重新定位。
+    func growPanel(_ panel: DockGrownOccupant, rides: Bool) {
+        if rides, let base = grownPanel, base !== panel, !menuClosing {
+            if let previous = grownRider, previous !== panel { previous.growthEnded(evicted: true) }
+            if grownRider !== panel { riderReveal = 0 }
+            grownRider = panel
+            motionGrowth.rise()
+        } else {
+            let fresh = grownMenu != nil || grownPanel !== panel
+            let idle = grownMenu == nil && grownPanel == nil
+            if let open = grownMenu {
+                if !menuClosing { finishGrownSession(open) }
+                open.clip.removeFromSuperview(); grownMenu = nil
+                setAccessibilityChildren(items.compactMap { icons[$0.id] })
+            }
+            if grownPanel !== panel { evictPanel() }
+            grownPanel = panel; menuClosing = false
+            openGrowth(from: presented[panel.growthID]?.midX ?? backdropRect.midX, idle: idle, fresh: fresh)
+            if panel.growthFollowsHover { onHold?("preview", true) }
+        }
+        panelChanged(panel)
+    }
+
+    /// 内容的尺寸或对准的图标变了。
+    func panelChanged(_ panel: DockGrownOccupant) {
+        guard let base = grownPanel, panel === base || panel === grownRider else { return }
+        if panel === base { panelPlace = base.growthFollowsHover ? measurePlace(base) : nil }
+        if !menuClosing {
+            let height = panelTarget(base).height
+            motionGrowth.resize(to: height)
+            reserveHeadroom(height + 8)
+        }
+        _ = advanceGrownPanel(delta: 0, reduceMotion: false)
+        onNeedsFrames?()
+    }
+
+    /// 收起面板：玻璃缩回应用栏；接在分组上的预览只收自己那一截。
+    func releasePanel(_ panel: DockGrownOccupant, animated: Bool) {
+        if panel === grownRider { grownRider = nil; panel.growthEnded(evicted: true); onNeedsFrames?(); return }
+        guard panel === grownPanel, !menuClosing || !animated else { return }
+        dropRider()
+        if panel.growthFollowsHover { onHold?("preview", false) }
+        menuClosing = true
+        if animated { beginClosingMotion() } else { removeGrownMenu() }
+    }
+
+    /// 应用栏要藏起来、换窗口或让开：菜单和面板都立即收掉。
+    func dropGrowth() {
+        closeGrownMenu(immediate: true)
+        guard grownPanel != nil else { return }
+        evictPanel(); removeGrownMenu()
+    }
+
+    private func dropRider() {
+        guard let rider = grownRider else { return }
+        grownRider = nil; rider.growthEnded(evicted: true)
+    }
+
+    private func evictPanel() {
+        dropRider()
+        guard let panel = grownPanel else { return }
+        grownPanel = nil; panelPlace = nil
+        if panel.growthFollowsHover, !menuClosing { onHold?("preview", false) }
+        panel.growthEnded(evicted: true)
+    }
+
+    private func measurePlace(_ panel: DockGrownOccupant) -> PanelPlace {
+        let bar = backdrop.frame, width = min(panel.growthSize.width, bar.width)
+        let center = growthCenter(panel.growthID) ?? bar.midX, scale = window?.backingScaleFactor ?? 2
+        let minX = growthMinX(((center - width / 2) * scale).rounded() / scale, width: width)
+        let side: PanelPlace.Side = minX == bar.minX ? .left : (minX + width == bar.maxX ? .right : .free)
+        // 放大的图标会高出应用栏上沿，内容从图标上方开始；预览出现后指针还会在图标上移动，多留一点。
+        let icons = presented.values.filter { $0.maxX > minX && $0.minX < minX + width }.map(\.maxY).max() ?? bar.maxY
+        return PanelPlace(side: side, minX: minX, foot: max(0, (icons - bar.maxY).rounded(.up)) + (panel.growthFollowsHover ? 3 : 0))
+    }
+
+    /// 停稳后的位置（本视图坐标）：玻璃的左右边与高度、内容和上面那截预览各自的矩形。
+    private func panelTarget(_ panel: DockGrownOccupant) -> (minX: CGFloat, maxX: CGFloat, height: CGFloat, base: CGRect, rider: CGRect?) {
+        let bar = backdrop.frame, place = panelPlace ?? measurePlace(panel)
+        let width = min(panel.growthSize.width, bar.width)
+        let x: CGFloat
+        switch place.side {
+        case .left: x = bar.minX
+        case .right: x = bar.maxX - width
+        case .free: x = place.minX
+        }
+        let base = CGRect(x: x, y: bar.maxY + place.foot, width: width, height: panel.growthSize.height)
+        guard let grownRider else { return (base.minX, base.maxX, place.foot + base.height, base, nil) }
+        let wide = min(grownRider.growthSize.width, bar.width)
+        let left = wide > width ? min(base.minX, max(base.maxX - wide, growthMinX(base.midX - wide / 2, width: wide))) : base.midX - wide / 2
+        let rider = CGRect(x: left, y: base.maxY, width: wide, height: grownRider.growthSize.height)
+        return (min(base.minX, left), max(base.maxX, left + wide), place.foot + base.height + rider.height, base, rider)
+    }
+
+    private func advanceGrownPanel(delta: TimeInterval, reduceMotion: Bool) -> Bool {
+        guard let panel = grownPanel, let window, let glass = backdrop as? DockGlassBackdropView else { return false }
+        let target = panelTarget(panel)
+        guard let (local, radius) = stepGrowth(minX: target.minX, maxX: target.maxX, height: target.height,
+                                               glass: glass, delta: delta, reduceMotion: reduceMotion) else { removeGrownMenu(); return true }
+        placeEndTray(panel.growthButtons, minX: target.minX, maxX: target.maxX, column: local)
+        func onScreen(_ rect: CGRect) -> CGRect { window.convertToScreen(convert(rect, to: nil)) }
+        let column = onScreen(local), settled = growthSettled && !menuClosing
+        panelScreenRect = onScreen(CGRect(x: target.minX, y: local.minY, width: target.maxX - target.minX, height: target.height))
+        var moving = panel.growthLayout(content: onScreen(target.base), column: column, radius: radius, closing: menuClosing, settled: settled, reveal: growthAlpha, delta: delta, reduceMotion: reduceMotion)
+        if let grownRider, let rect = target.rider {
+            // 玻璃长过它的一大半才显出来；收起时与下面的分组一起淡。
+            let covered = (local.maxY - rect.minY) / max(1, rect.height)
+            if reduceMotion { riderReveal = 1 } else if menuClosing { riderReveal = min(riderReveal, motionGrowth.reveal) }
+            else if covered > 0.62 || riderReveal > 0 { riderReveal = min(1, riderReveal + CGFloat(delta / 0.16)) }
+            moving = grownRider.growthLayout(content: onScreen(rect), column: column, radius: radius, closing: menuClosing, settled: settled, reveal: riderReveal, delta: delta, reduceMotion: reduceMotion) || moving || riderReveal < 1
+        }
+        return moving || !settled
+    }
+
+    private func advanceGrownMenu(delta: TimeInterval, reduceMotion: Bool) -> Bool {
+        guard let menu = grownMenu, let glass = backdrop as? DockGlassBackdropView else { return advanceGrownPanel(delta: delta, reduceMotion: reduceMotion) }
+        let target = grownTarget(menu)
+        guard let (column, radius) = stepGrowth(minX: target.minX, maxX: target.maxX, height: target.height,
+                                                glass: glass, main: target.main, side: target.side, delta: delta, reduceMotion: reduceMotion) else { removeGrownMenu(); return true }
+        placeEndTray(menu.endButtons, minX: target.minX, maxX: target.maxX, column: column)
+        let contentMoving = menu.place(column: column,
+                                       target: CGRect(x: target.minX, y: column.minY, width: target.maxX - target.minX, height: target.height),
+                                       foot: target.foot, sideReach: sideStep?.height.value, closing: menuClosing, reveal: growthAlpha, radius: radius, reduceMotion: reduceMotion)
+        return contentMoving || menuClosing || !growthSettled
+    }
+
+    func hoverMenu(at screenPoint: CGPoint) {
+        guard let menu = grownMenu, !menuClosing else { return }
+        menu.hover(atScreenPoint: screenPoint)
+    }
+
+    /// 收起菜单：玻璃缩回应用栏。immediate 用于应用栏自己要藏起来或换窗口时。
+    func closeGrownMenu(immediate: Bool = false) {
+        guard let menu = grownMenu else { return }
+        if !menuClosing {
+            menuClosing = true
+            finishGrownSession(menu)
+            beginClosingMotion()
+        }
+        if immediate { removeGrownMenu() }
+    }
+    static func closeOpenMenu() { surfaceWithMenu?.closeGrownMenu() }
+
+    private func beginClosingMotion() {
+        motionGrowth.beginClosing()
+        onNeedsFrames?()
+    }
+
+    /// 菜单不再接收操作：撤掉监听，按系统菜单的方式通知委托，放开冻结的布局。
+    private func finishGrownSession(_ menu: DockGrownMenu) {
+        for monitor in menuMonitors { NSEvent.removeMonitor(monitor) }
+        menuMonitors = []
+        menuKeyTap?.stop(); menuKeyTap = nil
+        menuSettleFraction = nil
+        (menu.menu as? ShelfApplicationMenu)?.onItemsChanged = nil
+        menuDidClose(menu.menu)
+    }
+
+    private func removeGrownMenu() {
+        removeEndTray(); widened = .zero
+        grownMenu?.clip.removeFromSuperview()
+        let panel = grownPanel
+        grownMenu = nil; grownPanel = nil; panelPlace = nil; menuClosing = false; sideStep = nil
+        (backdrop as? DockGlassBackdropView)?.growth = nil
+        setAccessibilityChildren(items.compactMap { icons[$0.id] })
+        reservedHeadroom = 0; panelScreenRect = .zero; departedGrowth = nil
+        onMenuHeadroom?(0)
+        panel?.growthEnded(evicted: false)
+    }
+
+    private func installMenuMonitors() {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
+            MainActor.assumeIsolated { self?.closeGrownMenu() }
+        }) { menuMonitors.append(global) }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.grownMenu != nil, !self.menuClosing else { return false }
+                guard event.window === self.window else { self.closeGrownMenu(); return false }
+                let point = self.convert(event.locationInWindow, from: nil)
+                if self.openMenuContains(point) { return false }
+                // 留白里的按钮：收起菜单再执行，与菜单项相同。
+                if event.type == .leftMouseDown, let button = self.endButton(at: point) {
+                    self.closeGrownMenu(); button.sendAction(button.action, to: button.target); return true
+                }
+                // 右键点别的图标：玻璃滑过去。其余点击只收起菜单，不触发底下的图标。
+                let opensMenu = event.type == .rightMouseDown || event.modifierFlags.contains(.control)
+                if opensMenu, self.backdropRect.contains(point)
+                    || DockMotionLayout.hitTest(point, frames: self.presented, orderedIDs: self.items.map(\.id)) != nil { return false }
+                self.closeGrownMenu()
+                return true
+            }
+            return consumed ? nil : event
+        }) { menuMonitors.append(local) }
+        menuKeyTap = DockMenuKeyTap(onKey: { [weak self] code, flags in
+            guard let self, let menu = self.grownMenu, !self.menuClosing else { return false }
+            switch menu.handleKey(code: code, command: flags.contains(.maskCommand) || flags.contains(.maskControl)) {
+            case .handled: return true
+            case .close: self.closeGrownMenu(); return true
+            case .pass: self.closeGrownMenu(); return false
+            }
+        }, onFlags: { [weak self] flags in
+            guard let self, let menu = self.grownMenu, !self.menuClosing else { return }
+            menu.reload(option: flags.contains(.maskAlternate)); self.onNeedsFrames?()
+        })
+    }
+
+    /// 按住右键（或长按）拖到菜单项上：跟随高亮，松开即选中。返回是否由长出的菜单处理。
+    func trackMenuPress(at screenPoint: CGPoint) -> Bool {
+        guard let menu = grownMenu, !menuClosing else { return false }
+        menu.highlight(atScreenPoint: screenPoint); hoverEndTray(at: screenPoint); return true
+    }
+    func releaseMenuPress(at screenPoint: CGPoint) -> Bool {
+        guard let menu = grownMenu, !menuClosing else { return false }
+        if let window, let button = endButton(at: convert(window.convertPoint(fromScreen: screenPoint), from: nil)) {
+            closeGrownMenu(); button.sendAction(button.action, to: button.target); return true
+        }
+        menu.release(atScreenPoint: screenPoint); return true
+    }
+    private func endButton(at point: CGPoint) -> GlassOptionButton? { endTray.superview === self ? endTray.button(at: point) : nil }
+    /// 启动后先备好长出用的图和图层，第一次右键不用现做。
+    func warmUpMenu() {
+        AppLoginItems.refresh()
+        if position == .bottom { (backdrop as? DockGlassBackdropView)?.warmUpGrowth() }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
-        MenuAppearance.animateOpeningMenu()
+        if !canGrowCurrent { MenuAppearance.animateOpeningMenu() }
         observedMenu = menu
         menuSnapshot = currentSnapshot()
         layoutFrames = presented
@@ -1333,7 +2345,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) {
         forwardedMenuDelegate?.menuDidClose?(menu)
         forwardedMenuDelegate = nil
-        observedMenu = nil; menuID = nil; menuSnapshot = nil
+        observedMenu = nil; menuSnapshot = nil
         layoutReleasedAt = ProcessInfo.processInfo.systemUptime
         onHold?("menu", false)
         onNeedsFrames?()
@@ -1372,6 +2384,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         let allowed = sender.draggingSourceOperationMask
         if isInternalReference(sender.draggingPasteboard) { return allowed.contains(.move) ? .move : .copy }
         if isFileOperationTarget(target) {
+            if isModuleDropTarget(target) { return Self.referenceOperation(allowed) }
             if target == "system:trash" { return allowed.contains(.move) ? .move : [] }
             guard copiesFiles(urls, to: target, allowed: allowed) else { return .move }
             return allowed.contains(.copy) ? .copy : []
@@ -1421,7 +2434,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     /// 返回指针是否在应用栏上；传 nil 或指针不在栏上时结束预览。
     @discardableResult
     func updateReferenceDrag(at screenPoint: CGPoint?) -> Bool {
-        guard let screenPoint, let window, window.frame.contains(screenPoint) else { endExternal(); return false }
+        guard let screenPoint, let window, contentScreenFrame.contains(screenPoint) else { endExternal(); return false }
         let point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
         let target = DockMotionLayout.hitTest(point, frames: presented, orderedIDs: items.map(\.id), expansion: 0)
         if isFileOperationTarget(target) || target.flatMap({ id in items.first(where: { $0.id == id })?.acceptsFileDrops }) == false {
@@ -1467,7 +2480,12 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         pasteboard.types?.contains(NSPasteboard.PasteboardType("io.daliang.dockfolders.application-reference")) == true
     }
     private func isFileOperationTarget(_ id: String?) -> Bool {
-        id?.hasPrefix("file:") == true || id == "system:trash" || id == "system:downloads"
+        id?.hasPrefix("file:") == true || id == "system:trash" || id == "system:downloads" || isModuleDropTarget(id)
+    }
+    /// 接收文件的小组件（收纳栏）：只记引用，不拷贝也不移动文件。
+    private func isModuleDropTarget(_ id: String?) -> Bool {
+        guard let id, id.hasPrefix("module:") else { return false }
+        return items.first(where: { $0.id == id })?.acceptsFileDrops == true
     }
 
     private func updateOverlay() {
@@ -1495,11 +2513,14 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
 
 @MainActor
 final class DockMotionIcon: NSView {
+    /// 最近一次鼠标单击打开的条目与点击在条目内的相对位置；键盘、辅助功能打开时没有这条记录。
+    static var lastActivation: (id: String, unit: CGPoint)?
     private(set) var item: DockDisplayItem
     weak var surface: DockMotionSurface?
     private let mergePreview = DockMergePreview()
     private var iconBitmap: CGImage?
     private var pressedBitmap: CGImage?
+    private var liveLayer: CALayer?
     private var rasterizedIcon: NSImage?
     /// iconBitmap 是按哪个外观键画的（DockIconProvider.appearanceKey）。
     private var rasterizedAppearance: String?
@@ -1538,9 +2559,18 @@ final class DockMotionIcon: NSView {
     func update(_ item: DockDisplayItem) {
         let badgeChanged = self.item.badge != item.badge
         self.item = item
+        if liveLayer !== item.liveLayer {
+            liveLayer?.removeFromSuperlayer()
+            liveLayer = item.liveLayer
+            // 放在本视图内容之上、角标等子视图之下。
+            if let liveLayer { layer?.insertSublayer(liveLayer, at: 0) }
+            needsLayout = true
+        }
         if rasterizedIcon !== item.icon || iconBitmap == nil {
             // 仅图像或外观改变时解析表示；悬停放大直接缩放已有纹理。按本视图的外观画（分组底板、App 的深色图标）。
-            var proposed = CGRect(x: 0, y: 0, width: 128, height: 128)
+            // 宽小组件按自己的长宽比取位图（高 128 像素），图标仍是 128 见方。
+            let aspect = item.icon.size.height > 0 ? max(1, item.icon.size.width / item.icon.size.height) : 1
+            var proposed = CGRect(x: 0, y: 0, width: (128 * aspect).rounded(), height: 128)
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 iconBitmap = item.icon.cgImage(forProposedRect: &proposed, context: nil,
                     hints: [.interpolation: NSImageInterpolation.high])
@@ -1606,7 +2636,7 @@ final class DockMotionIcon: NSView {
     }
     override func mouseDragged(with event: NSEvent) {
         // 长按弹出菜单后不松手，拖到菜单项上松开即选中。
-        if DockMenuPopover.shared.trackPress(at: NSEvent.mouseLocation) { return }
+        if surface?.trackMenuPress(at: NSEvent.mouseLocation) == true || DockMenuPopover.shared.trackPress(at: NSEvent.mouseLocation) { return }
         guard let downPoint, let surface, !longPressTriggered else { return }
         let point = surface.convert(event.locationInWindow, from: nil)
         if !dragged, hypot(point.x - downPoint.x, point.y - downPoint.y) > 5 {
@@ -1617,7 +2647,7 @@ final class DockMotionIcon: NSView {
     }
     override func mouseUp(with event: NSEvent) {
         cancelLongPress()
-        if DockMenuPopover.shared.releasePress(at: NSEvent.mouseLocation) { return }
+        if surface?.releaseMenuPress(at: NSEvent.mouseLocation) == true || DockMenuPopover.shared.releasePress(at: NSEvent.mouseLocation) { return }
         guard downPoint != nil, let surface else { return }
         let point = surface.convert(event.locationInWindow, from: nil)
         let wasDragged = dragged
@@ -1625,7 +2655,12 @@ final class DockMotionIcon: NSView {
         surface.releasePress()
         downPoint = nil; dragged = false; pressed = false; longPressTriggered = false
         if wasDragged { surface.finishDrag(at: point, cancelled: false) }
-        else if !wasLongPress, frame.contains(point) { surface.open(item.id) }
+        else if !wasLongPress, frame.contains(point) {
+            // 小组件按点在哪里决定动作（如快捷指令的第几个按钮）：记下点击在条目内的相对位置（左下为 0,0）。
+            Self.lastActivation = (item.id, CGPoint(x: (point.x - frame.minX) / max(1, frame.width),
+                                                    y: (point.y - frame.minY) / max(1, frame.height)))
+            surface.open(item.id)
+        }
     }
     func cancelPressForMenu() {
         cancelLongPress()
@@ -1635,13 +2670,22 @@ final class DockMotionIcon: NSView {
         longPressTimer?.invalidate(); longPressTimer = nil
     }
     override func menu(for event: NSEvent) -> NSMenu? { surface?.makeMenu(id: item.id) }
+    override func scrollWheel(with event: NSEvent) {
+        // 松手后的惯性不算，免得音量自己跑。
+        guard item.id.hasPrefix("module:"), event.momentumPhase.isEmpty, event.scrollingDeltaY != 0 else { super.scrollWheel(with: event); return }
+        DockMotionSurface.scrolledModule?(item.id, VolumeScroll.step(deltaY: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas, inverted: event.isDirectionInvertedFromDevice))
+    }
     override func rightMouseDown(with event: NSEvent) {
         guard let surface else { return }
         cancelLongPress()
         surface.showMenu(for: item.id)
     }
-    override func rightMouseDragged(with event: NSEvent) { DockMenuPopover.shared.trackPress(at: NSEvent.mouseLocation) }
-    override func rightMouseUp(with event: NSEvent) { DockMenuPopover.shared.releasePress(at: NSEvent.mouseLocation) }
+    override func rightMouseDragged(with event: NSEvent) {
+        if surface?.trackMenuPress(at: NSEvent.mouseLocation) != true { DockMenuPopover.shared.trackPress(at: NSEvent.mouseLocation) }
+    }
+    override func rightMouseUp(with event: NSEvent) {
+        if surface?.releaseMenuPress(at: NSEvent.mouseLocation) != true { DockMenuPopover.shared.releasePress(at: NSEvent.mouseLocation) }
+    }
     // 图像直接作为图层内容并按框缩放：悬停放大时由 Core Animation 缩放，不依赖重绘。
     // 之前在 draw 里绘制、依赖 AppKit 缩放旧内容，实际画面不随放大变大（框变大、图标不变）。
     override var wantsUpdateLayer: Bool { true }
@@ -1654,8 +2698,19 @@ final class DockMotionIcon: NSView {
         // 按下照系统 Dock：换成颜色乘 0.4 的图，透明度不变，玻璃不会透上来。
         if pressed, pressedBitmap == nil, let iconBitmap { pressedBitmap = DockPressDarkening.darkened(iconBitmap) }
         layer.contents = mergePreview.isActive ? nil : pressed ? pressedBitmap ?? iconBitmap : iconBitmap
+        liveLayer?.isHidden = mergePreview.isActive
     }
+    /// 动画图层按图像的点尺寸搭建，这里整体缩放到条目此刻的大小（悬停放大时也跟着），不触发隐式动画。
+    private func layoutLiveLayer() {
+        guard let liveLayer, liveLayer.bounds.width > 0, liveLayer.bounds.height > 0 else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        liveLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        liveLayer.setAffineTransform(CGAffineTransform(scaleX: bounds.width / liveLayer.bounds.width, y: bounds.height / liveLayer.bounds.height))
+        CATransaction.commit()
+    }
+
     override func layout() {
+        layoutLiveLayer()
         super.layout()
         if mergePreview.frame != bounds { mergePreview.frame = bounds }
         let badgeFrame = badgeView.frame(inIcon: bounds)
@@ -1692,15 +2747,15 @@ final class DockMergePreview: NSView {
         for sublayer in [folder, plate, target, source] { sublayer.actions = still }
         target.contentsGravity = .resize; target.minificationFilter = .trilinear
         source.contentsGravity = .resize; source.minificationFilter = .trilinear
+        plate.contentsGravity = .resize; plate.minificationFilter = .trilinear
         folder.addSublayer(plate); folder.addSublayer(target); folder.addSublayer(source)
         layer?.addSublayer(folder)
         isHidden = true
         plate.opacity = 0; source.opacity = 0
-        recolor()
     }
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); recolor() }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); if plate.contents != nil { drawPlate() } }
 
     /// 拖动图标落入的格子：新分组为右上格；加入已有分组为下一个空格。
     var landingRect: CGRect {
@@ -1712,11 +2767,7 @@ final class DockMergePreview: NSView {
         super.layout()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         folder.bounds = bounds; folder.position = CGPoint(x: bounds.midX, y: bounds.midY)
-        let plateRect = GroupIconGeometry.plate(in: bounds)
-        plate.bounds = CGRect(origin: .zero, size: plateRect.size)
-        plate.position = CGPoint(x: plateRect.midX, y: plateRect.midY)
-        plate.cornerRadius = GroupIconGeometry.cornerRadius(of: plateRect)
-        plate.borderWidth = max(0.5, bounds.width / 128)
+        plate.bounds = bounds; plate.position = CGPoint(x: bounds.midX, y: bounds.midY)
         target.bounds = bounds; target.position = CGPoint(x: bounds.midX, y: bounds.midY)
         let landing = landingRect
         source.bounds = CGRect(origin: .zero, size: landing.size)
@@ -1729,7 +2780,10 @@ final class DockMergePreview: NSView {
         guard next != state else { return }
         state = next
         hideWork?.cancel(); hideWork = nil
-        if next != .none { isActive = true; isHidden = false }
+        if next != .none {
+            isActive = true; isHidden = false
+            if !targetIsGroup, plate.contents == nil { drawPlate() }
+        }
         if next != .landing, source.opacity != 0 { source.opacity = 0 }
         apply(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         guard next == .none else { return }
@@ -1737,6 +2791,7 @@ final class DockMergePreview: NSView {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.state == .none else { return }
             self.isHidden = true; self.isActive = false
+            self.plate.contents = nil
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
@@ -1793,11 +2848,13 @@ final class DockMergePreview: NSView {
         layer.add(spring, forKey: "transform")
     }
 
-    private func recolor() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            plate.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.9).cgColor
-            plate.borderColor = NSColor.white.withAlphaComponent(0.3).cgColor
-        }
+    /// 与分组图标同一张底板。每个图标都有一层这样的预览，要合并时才画，收起就丢掉。
+    private func drawPlate() {
+        let appearance = effectiveAppearance
+        let image = DockIconProvider.bitmapImage(size: NSSize(width: 128, height: 128), appearance: appearance) { DockIconProvider.drawGroupPlate(in: $0, appearance: appearance) }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        plate.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        CATransaction.commit()
     }
 }
 
@@ -1809,7 +2866,8 @@ final class MenuAppearance: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) { Self.animateOpeningMenu() }
 
     static func animateOpeningMenu() {
-        guard let window = NSApp.windows.last(where: { !$0.isVisible && String(describing: type(of: $0)) == "NSPopupMenuWindow" }) else { return }
+        // 图标右键菜单由 DockMenuPopover 让它从箭尖长出，这里不再叠淡入。
+        guard !DockMenuPopover.shared.isShown, let window = NSApp.windows.last(where: { !$0.isVisible && String(describing: type(of: $0)) == "NSPopupMenuWindow" }) else { return }
         window.alphaValue = 0
         MenuFadeIn(window: window).start()
     }
@@ -1993,7 +3051,6 @@ private final class DockMotionOverlay: NSView {
     private var separatorLayers: [CALayer] = []
     private var dotLayers: [CALayer] = []
     private let placeholderLayer = CALayer()
-    private var state = DockMotionOverlayState()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2007,7 +3064,6 @@ private final class DockMotionOverlay: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func apply(_ state: DockMotionOverlayState) {
-        self.state = state
         CATransaction.begin(); CATransaction.setDisableActions(true)
         let addedSeparators = sync(&separatorLayers, count: state.separators.count)
         let addedDots = sync(&dotLayers, count: state.runningDots.count)

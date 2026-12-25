@@ -113,6 +113,30 @@ struct ShelfStoreChecks {
             try expect(reopened.previous == initial, "无撤销保存改变了既有撤销目标")
         }
 
+        scenario("05b-收纳栏自动改动不占用撤销") { directory in
+            var initial = configuration()
+            var shelf = ShelfModule(kind: ShelfModule.fileShelf, span: 1); shelf.files = ["/示例/旧.pdf"]
+            initial.modules = [shelf]
+            let store = try ShelfStore(root: directory, initial: initial)
+            try store.save(initial, recordUndo: false)
+            let before = store.configuration
+            try store.save(changed(before))
+            var auto = store.configuration.modules![0]
+            auto.files = ["/示例/新.png", "/示例/旧.pdf"]; auto.unseen = ["/示例/新.png"]
+            try store.saveAutomaticChange(auto)
+            try expect(store.configuration.modules?[0] == auto, "自动收进没有保存")
+            try store.undo()
+            var expected = before; expected.modules?[0] = auto
+            try expect(store.configuration == expected, "撤销应还原分组并保留自动收进的文件")
+            // 用户自己清空后又自动收进：仍能撤销清空。
+            var cleared = store.configuration; cleared.modules?[0].files = nil; cleared.modules?[0].unseen = nil
+            try store.save(cleared)
+            var later = store.configuration.modules![0]; later.files = ["/示例/再新.png"]
+            try store.saveAutomaticChange(later)
+            try store.undo()
+            try expect(store.configuration.modules?[0].files == auto.files, "自动收进后撤销不回清空前的文件")
+        }
+
         scenario("06-保存失败不污染内存与磁盘撤销") { directory in
             let initial = configuration()
             let store = try ShelfStore(root: directory, initial: initial)

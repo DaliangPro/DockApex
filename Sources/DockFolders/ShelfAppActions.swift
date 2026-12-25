@@ -104,6 +104,16 @@ enum ShelfAppActions {
         ShelfRunningApplications.shared.running(app)
     }
 
+    /// 给人看的名字：与访达和原生 Dock 一样用系统显示名（访达、微信、百度网盘），存下的常是英文名。App 不在了才用存下的。
+    static func displayName(_ app: AppReference) -> String {
+        if let name = displayNames[app] { return name }
+        guard FileManager.default.fileExists(atPath: app.path) else { return app.name }
+        let name = (FileManager.default.displayName(atPath: app.path) as NSString).deletingPathExtension
+        displayNames[app] = name
+        return name
+    }
+    private static var displayNames: [AppReference: String] = [:]
+
     static func icon(_ app: AppReference) -> NSImage {
         DockIconProvider.shared.icon(for: app)
     }
@@ -133,7 +143,7 @@ enum ShelfAppActions {
             let openedPID = opened?.processIdentifier
             Task { @MainActor in
                 guard ShelfInteractionCoordinator.shared.permits(interaction) else { return }
-                if let message { showError(title: "无法打开“\(app.name)”", message: message); return }
+                if let message { showError(title: "无法打开“\(displayName(app))”", message: message); return }
                 if let openedPID, let opened = NSRunningApplication(processIdentifier: openedPID) {
                     ShelfRunningApplications.shared.register(opened)
                 }
@@ -168,7 +178,7 @@ enum ShelfAppActions {
             let openedPID = opened?.processIdentifier
             Task { @MainActor in
                 guard ShelfInteractionCoordinator.shared.permits(interaction) else { return }
-                if let message { showError(title: "“\(app.name)”无法打开这些项目", message: message) }
+                if let message { showError(title: "“\(displayName(app))”无法打开这些项目", message: message) }
                 else {
                     if let openedPID, let opened = NSRunningApplication(processIdentifier: openedPID) {
                         ShelfRunningApplications.shared.register(opened)
@@ -179,46 +189,107 @@ enum ShelfAppActions {
         }
     }
 
-    /// 顺序与原生 Dock 一致：打开与窗口在上，选项类在中间（`extraItems` 接在“在 Finder 中显示”之后），
-    /// 隐藏、退出、强制退出放在最下面。
-    static func applicationMenu(_ app: AppReference, extraItems: [NSMenuItem] = [], allowRemoval: Bool = false,
-                                onRemove: (() -> Void)? = nil, onActivate: (() -> Void)? = nil) -> NSMenu {
-        let menu = ShelfApplicationMenu(application: app, onWindowSelected: onActivate)
-        menu.addItem(ShelfMenuItem("打开 / 切换") { open(app); onActivate?() })
-        let target = running(app)
-        // 常用窗口直接出现在当前菜单，菜单打开后的 AX 更新也在原处补全。
-        if target != nil { menu.installCachedWindows() }
-        menu.addItem(.separator())
-        menu.addItem(ShelfMenuItem("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([app.appURL]) })
-        for item in extraItems { menu.addItem(item) }
-        if allowRemoval, let onRemove { menu.addItem(ShelfMenuItem("从应用栏移除", handler: onRemove)) }
-        if let target {
-            menu.addItem(.separator())
-            menu.addItem(ShelfMenuItem(target.isHidden ? "显示" : "隐藏") {
-                let interaction = ShelfInteractionCoordinator.shared.begin(app)
-                guard ShelfRunningApplications.shared.isCurrent(target) else { return }
-                if target.isHidden { open(app) }
-                else if !target.hide() {
-                    reportUnfulfilledAction(target, interaction: interaction, hasReachedState: { target.isHidden },
-                        title: "未能隐藏“\(app.name)”", message: "应用仍未隐藏，请稍后重试。")
-                }
-            })
-            if app.bundleIdentifier != "com.apple.finder" {
-                menu.addItem(ShelfMenuItem("退出") {
-                    let interaction = ShelfInteractionCoordinator.shared.begin(app)
-                    guard ShelfRunningApplications.shared.isCurrent(target) else { return }
-                    if !target.terminate() {
-                        reportUnfulfilledAction(target, interaction: interaction, hasReachedState: { target.isTerminated },
-                            title: "“\(app.name)”尚未退出", message: "请检查应用是否有待处理的确认对话框；必要时可使用强制退出。")
-                    }
-                })
-                menu.addItem(ShelfMenuItem("强制退出…") {
-                    guard ShelfRunningApplications.shared.isCurrent(target) else { return }
-                    forceQuit(app)
-                })
+    /// 访达菜单旁边留白里的文件夹按钮。找不到的（移走了、磁盘没接上）先不放，接上就回来。
+    private static func finderFolders(_ saved: [String]?, _ onActivate: (() -> Void)?) -> [GlassOptionButton] {
+        FinderFolders(saved: saved).entries.filter { FileManager.default.fileExists(atPath: $0.path) }.map { entry in
+            DockEndAction.button(symbol: entry.symbol, name: folderName(entry)) {
+                onActivate?()
+                openFolder(URL(fileURLWithPath: entry.path, isDirectory: true))
             }
         }
+    }
+    static func folderName(_ entry: FinderFolders.Entry) -> String { entry.name ?? FileManager.default.displayName(atPath: entry.path) }
+    /// 打开文件夹的窗口；检查时换成假的。
+    static var openFolder: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
+    /// 顺序与原生 Dock 一致：窗口在上，选项类在中间（不收进子菜单；`extraItems` 是“移除 / 保留”这类由栏决定的项，排在最前），
+    /// 显示所有窗口、隐藏、退出在最下面。按住 Option 时隐藏变隐藏其他、退出变强制退出；没有响应时直接给强制退出。
+    /// folders 是访达旁边放的文件夹，只对访达有用。
+    static func applicationMenu(_ app: AppReference, extraItems: [NSMenuItem] = [], folders: [String]? = nil, onActivate: (() -> Void)? = nil) -> NSMenu {
+        let menu = ShelfApplicationMenu(application: app, onWindowSelected: onActivate)
+        let target = running(app), isFinder = app.bundleIdentifier == "com.apple.finder"
+        let unresponsive = target.map(AppDockCommands.isUnresponsive) ?? false
+        if unresponsive {
+            let status = NSMenuItem(title: "应用程序没有响应", action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            menu.addItem(status); menu.addItem(.separator())
+        }
+        for item in extraItems { menu.addItem(item) }
+        if isFinder { menu.endButtons = finderFolders(folders, onActivate) }
+        if !isFinder {
+            if AppLoginItems.isSupported {
+                let login = ShelfMenuItem("登录时打开") { toggleLoginItem(app) }
+                login.state = AppLoginItems.contains(app.appURL) ? .on : .off
+                menu.loginItem = login
+                menu.addItem(login)
+            }
+            menu.addItem(ShelfMenuItem("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([app.appURL]); onActivate?() })
+        }
+        if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
+        guard let target else {
+            menu.addItem(ShelfMenuItem("打开") { open(app); onActivate?() })
+            // 名称与原生 Dock 一致。
+            if BackgroundApplications.shared.entry(for: app) != nil {
+                menu.addItem(ShelfMenuItem("停止在后台运行") { stopInBackground(app) })
+            }
+            return menu
+        }
+        let quit = ShelfMenuItem("强制退出") {
+            guard ShelfRunningApplications.shared.isCurrent(target) else { return }
+            forceQuit(app)
+        }
+        quit.stepsAside = true
+        if unresponsive { menu.addItem(quit); return menu }
+        // 常用窗口直接出现在当前菜单，菜单打开后的 AX 更新也在原处补全。
+        menu.installCachedWindows()
+        if AppDockCommands.canShowAllWindows {
+            menu.addItem(ShelfMenuItem("显示所有窗口") {
+                guard ShelfRunningApplications.shared.isCurrent(target) else { return }
+                _ = ShelfInteractionCoordinator.shared.begin(app)
+                AppDockCommands.showAllWindows(of: target); onActivate?()
+            })
+        }
+        let hide = ShelfMenuItem(target.isHidden ? "显示" : "隐藏") {
+            let interaction = ShelfInteractionCoordinator.shared.begin(app)
+            guard ShelfRunningApplications.shared.isCurrent(target) else { return }
+            if target.isHidden { open(app); onActivate?() }
+            else if !target.hide() {
+                reportUnfulfilledAction(target, interaction: interaction, hasReachedState: { target.isHidden },
+                    title: "未能隐藏“\(displayName(app))”", message: "应用仍未隐藏，请稍后重试。")
+            }
+        }
+        hide.stepsAside = !target.isHidden
+        menu.addItem(hide)
+        menu.addAlternate(ShelfMenuItem("隐藏其他") {
+            guard ShelfRunningApplications.shared.isCurrent(target) else { return }
+            _ = ShelfInteractionCoordinator.shared.begin(app)
+            open(app)
+            for other in NSWorkspace.shared.runningApplications
+            where other.activationPolicy == .regular && other != target && other != .current && !other.isHidden { other.hide() }
+        })
+        if !isFinder {
+            let leave = ShelfMenuItem("退出") {
+                let interaction = ShelfInteractionCoordinator.shared.begin(app)
+                guard ShelfRunningApplications.shared.isCurrent(target) else { return }
+                if !target.terminate() {
+                    reportUnfulfilledAction(target, interaction: interaction, hasReachedState: { target.isTerminated },
+                        title: "“\(displayName(app))”尚未退出", message: "请检查应用是否有待处理的确认对话框；必要时可使用强制退出。")
+                }
+            }
+            leave.stepsAside = true
+            menu.addItem(leave)
+            menu.addAlternate(quit)
+        }
         return menu
+    }
+
+    private static func toggleLoginItem(_ app: AppReference) {
+        let enable = !AppLoginItems.contains(app.appURL)
+        AppLoginItems.set(enable, for: app.appURL) { done in
+            guard !done else { return }
+            showError(title: enable ? "未能把“\(displayName(app))”设为登录时打开" : "未能取消“\(displayName(app))”登录时打开",
+                      message: "请在“系统设置 › 通用 › 登录项与扩展”中更改。")
+        }
     }
 
     static func showError(title: String, message: String) {
@@ -234,7 +305,7 @@ enum ShelfAppActions {
         _ = ShelfInteractionCoordinator.shared.begin(app)
         guard let running = running(app) else { return }
         let alert = NSAlert()
-        alert.messageText = "强制退出“\(app.name)”？"
+        alert.messageText = "强制退出“\(displayName(app))”？"
         alert.informativeText = "尚未保存的更改可能会丢失。"
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "强制退出")
@@ -245,8 +316,27 @@ enum ShelfAppActions {
             let interaction = ShelfInteractionCoordinator.shared.begin(app)
             if !current.forceTerminate() {
                 reportUnfulfilledAction(current, interaction: interaction, hasReachedState: { current.isTerminated },
-                    title: "“\(app.name)”尚未退出", message: "强制退出后应用仍在运行，请稍后重试。")
+                    title: "“\(displayName(app))”尚未退出", message: "强制退出后应用仍在运行，请稍后重试。")
             }
+        }
+    }
+
+    /// 前台程序已退出、进程还留在后台的 App：确认后结束留下的进程。确认期间它们可能已变，点下时重新取。
+    static func stopInBackground(_ app: AppReference) {
+        _ = ShelfInteractionCoordinator.shared.begin(app)
+        guard BackgroundApplications.shared.entry(for: app) != nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "停止“\(displayName(app))”在后台运行？"
+        alert.informativeText = "正在后台进行的工作会中断。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "停止")
+        NSApp.activate()
+        guard alert.runModal() == .alertSecondButtonReturn,
+              let entry = BackgroundApplications.shared.entry(for: app) else { return }
+        Task { @MainActor in
+            let stopped = await BackgroundApplications.terminate(entry.processes)
+            BackgroundApplications.shared.refresh()
+            if !stopped { showError(title: "“\(displayName(app))”仍在后台运行", message: "有进程没能结束，可在“活动监视器”中查看。") }
         }
     }
 
@@ -267,46 +357,10 @@ enum ShelfAppActions {
     }
 }
 
-@MainActor
-/// 菜单里的一行滑块：左边标题、右边滑块，拖动时连续回调，松手时 finished 为 true。
-/// 设置菜单用它调应用栏的大小与放大，对应系统设置里程序坞的两个滑块。
-final class ShelfMenuSlider: NSView {
-    let slider: NSSlider
-    private let handler: (Double, Bool) -> Void
-
-    init(title: String, value: Double, range: ClosedRange<Double>, handler: @escaping (Double, Bool) -> Void) {
-        self.handler = handler
-        slider = NSSlider(value: value, minValue: range.lowerBound, maxValue: range.upperBound, target: nil, action: nil)
-        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: 28))
-        let label = NSTextField(labelWithString: title)
-        label.font = .menuFont(ofSize: 0)
-        slider.isContinuous = true
-        slider.controlSize = .small
-        slider.target = self
-        slider.action = #selector(changed)
-        slider.setAccessibilityLabel(title)
-        for view in [label, slider] as [NSView] { view.translatesAutoresizingMaskIntoConstraints = false; addSubview(view) }
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            // 标题栏宽按四个字留足，两行的滑块左端对齐。
-            slider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 92),
-            slider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            slider.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-    required init?(coder: NSCoder) { nil }
-
-    func update(value: Double, range: ClosedRange<Double>) {
-        slider.minValue = range.lowerBound; slider.maxValue = range.upperBound
-        slider.doubleValue = value
-    }
-
-    @objc private func changed() { handler(slider.doubleValue, NSApp.currentEvent?.type == .leftMouseUp) }
-}
-
 final class ShelfMenuItem: NSMenuItem {
     private let handler: () -> Void
+    /// 选了之后这个 App 会让出前台（退出、隐藏），系统随即换上另一个 App。
+    var stepsAside = false
     init(_ title: String, key: String = "", handler: @escaping () -> Void) {
         self.handler = handler
         super.init(title: title, action: #selector(invoke), keyEquivalent: key)
@@ -314,4 +368,13 @@ final class ShelfMenuItem: NSMenuItem {
     }
     required init(coder: NSCoder) { fatalError("不支持从归档载入菜单") }
     @objc private func invoke() { handler() }
+
+    /// 能连着勾的项：点了之后玻璃菜单不收，照新的情况更新勾选。
+    private(set) var update: (() -> Void)?
+    static func check(_ title: String, isOn: @escaping () -> Bool, isEnabled: @escaping () -> Bool = { true }, handler: @escaping () -> Void) -> ShelfMenuItem {
+        let item = ShelfMenuItem(title, handler: handler)
+        item.update = { [weak item] in item?.state = isOn() ? .on : .off; item?.isEnabled = isEnabled() }
+        item.update?()
+        return item
+    }
 }

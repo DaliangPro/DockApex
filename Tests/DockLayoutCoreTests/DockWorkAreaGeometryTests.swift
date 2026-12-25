@@ -14,6 +14,51 @@ private func workZone(_ position: DockPosition = .bottom) -> DockWorkAreaZone {
     return DockWorkAreaZone(displayUUID: "主屏", screenFrame: workScreen, usableFrame: workUsable, reservedFrame: reserved, position: position)
 }
 
+@Test func `DeepSeek底部只留29点时补足28点并回读居中后的偏移`() {
+    let screen = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+    let zone = DockWorkAreaZone(displayUUID: "LG", screenFrame: screen,
+                               usableFrame: CGRect(x: 0, y: 0, width: 2560, height: 1410),
+                               reservedFrame: CGRect(x: 0, y: 0, width: 2560, height: 57), position: .bottom)
+    let current = CGRect(x: 0, y: 29, width: 2560, height: 1352)
+    let target = DockWorkAreaGeometry.adjustedFrame(current, zones: [zone], allowIntruding: true)?.frame
+    #expect(target == CGRect(x: 0, y: 57, width: 2560, height: 1324))
+    if let target {
+        #expect(DockWorkAreaGeometry.writeSteps(from: current, to: target) == [.size])
+        let recentered = CGRect(x: 0, y: 43, width: 2560, height: 1324)
+        #expect(DockWorkAreaGeometry.writeSteps(from: recentered, to: target) == [.position])
+        #expect(DockWorkAreaGeometry.adjustedFrame(target, zones: [zone], allowIntruding: true) == nil)
+    }
+    let moveOnly = CGRect(x: 100, y: 29, width: 2200, height: 1352)
+    let moved = DockWorkAreaGeometry.adjustedFrame(moveOnly, zones: [zone], allowIntruding: true)?.frame
+    #expect(moved == CGRect(x: 100, y: 57, width: 2200, height: 1352))
+    if let moved { #expect(DockWorkAreaGeometry.writeSteps(from: moveOnly, to: moved) == [.position]) }
+}
+
+@Test func `底部收短保持左上角时只写尺寸且居中后补齐位置`() {
+    let target = CGRect(x: 0, y: 60, width: 1600, height: 910)
+    #expect(DockWorkAreaGeometry.writeSteps(from: workUsable, to: target) == [.size])
+    let recentered = CGRect(x: 0, y: 30, width: 1600, height: 910)
+    #expect(DockWorkAreaGeometry.writeSteps(from: recentered, to: target) == [.position])
+    #expect(DockWorkAreaGeometry.writeSteps(from: target, to: target).isEmpty)
+    #expect(DockWorkAreaGeometry.writeSteps(from: target, to: workUsable) == [.size])
+}
+
+@Test func `侧边收窄先缩后移而恢复先移后放大`() {
+    let left = CGRect(x: 60, y: 0, width: 1540, height: 970)
+    #expect(DockWorkAreaGeometry.writeSteps(from: workUsable, to: left) == [.size, .position])
+    #expect(DockWorkAreaGeometry.writeSteps(from: left, to: workUsable) == [.position, .size])
+    let right = CGRect(x: 0, y: 0, width: 1540, height: 970)
+    #expect(DockWorkAreaGeometry.writeSteps(from: workUsable, to: right) == [.size])
+}
+
+@Test func `让位连续失败后降频而不永久停止重试`() {
+    #expect(DockWorkAreaGeometry.retryDelay(after: 1) == 1)
+    #expect(DockWorkAreaGeometry.retryDelay(after: 2) == 1)
+    #expect(DockWorkAreaGeometry.retryDelay(after: 3) == 30)
+    #expect(DockWorkAreaGeometry.retryDelay(after: 20) == 30)
+    #expect(DockWorkAreaGeometry.nextRetry([100 + DockWorkAreaGeometry.retryDelay(after: 3)], now: 101) == 130)
+}
+
 @Test func `隐藏系统Dock残留57pt占位不会阻止内屏避让`() {
     let screen = CGRect(x: 1012, y: -1329, width: 2056, height: 1329)
     let staleNativeVisible = CGRect(x: 1012, y: -1272, width: 2056, height: 1233)
@@ -202,9 +247,20 @@ private let lgZone = DockWorkAreaZone(displayUUID: "LG", screenFrame: lgScreen, 
     // 已运行的 App 以为底部没有 Dock，把语音条摆在离底 19 点；原生 Dock 下它在 57 + 19 = 76。
     let hud = CGRect(x: 1300, y: 19, width: 400, height: 44)
     #expect(DockWorkAreaGeometry.floatingAdjustment(hud, zones: [lgZone]) == CGPoint(x: 1300, y: 76))
-    // 有一截伸到屏幕外：至少挪到占位上沿。
+    // 有一截伸到屏幕外（包括微信输入法语音胶囊底部带 30 点透明阴影留白）：至少挪到占位上沿。
     #expect(DockWorkAreaGeometry.floatingAdjustment(CGRect(x: 1300, y: -10, width: 400, height: 44), zones: [lgZone])
             == CGPoint(x: 1300, y: 57))
+    #expect(DockWorkAreaGeometry.floatingAdjustment(CGRect(x: 1180, y: -30, width: 200, height: 130), zones: [lgZone])
+            == CGPoint(x: 1180, y: 57))
+    #expect(DockWorkAreaGeometry.floatingAdjustment(CGRect(x: 1180, y: -30, width: 200, height: 56), zones: [lgZone])
+            == CGPoint(x: 1180, y: 57))
+}
+
+@Test func `区分标准铺满平铺与普通伸进大窗以决定是否第一眼立即让位`() {
+    let tiledAdj = DockWorkAreaGeometry.adjustedFrame(workUsable, zones: [workZone()], allowIntruding: true)
+    #expect(tiledAdj?.isTiled == true)
+    let intrudingAdj = DockWorkAreaGeometry.adjustedFrame(CGRect(x: 0, y: 29, width: 1504, height: 1604), zones: [lgZone], allowIntruding: true)
+    #expect(intrudingAdj?.isTiled == false)
 }
 
 @Test func `没伸进应用栏或太高的窗口不按悬浮条处理`() {
@@ -223,4 +279,38 @@ private let lgZone = DockWorkAreaZone(displayUUID: "LG", screenFrame: lgScreen, 
     #expect(DockWorkAreaGeometry.nextRetry([], now: 10) == nil)
     #expect(DockWorkAreaGeometry.nextRetry([9, 9.5], now: 10) == nil)
     #expect(DockWorkAreaGeometry.nextRetry([9, 11, 10.5], now: 10) == 10.5)
+}
+
+@Test func `浮窗回到被挪走前的原位置才算较劲`() {
+    let original = CGRect(x: 1300, y: 19, width: 400, height: 44)
+    let nearby = CGRect(x: 1302, y: 20, width: 400, height: 44)
+    let followedCursor = CGRect(x: 700, y: 19, width: 400, height: 44)
+    #expect(DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: original, movedAt: 100, current: original, now: 101))
+    #expect(DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: original, movedAt: 100, current: nearby, now: 101))
+    #expect(!DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: original, movedAt: 100, current: followedCursor, now: 101))
+}
+
+@Test func `浮窗较劲只认挪开后的一点五秒且必须记录过原位置`() {
+    let original = CGRect(x: 1300, y: 19, width: 400, height: 44)
+    #expect(!DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: original, movedAt: 100, current: original, now: 101.6))
+    #expect(!DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: nil, movedAt: 100, current: original, now: 101))
+    #expect(!DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: original, movedAt: nil, current: original, now: 101))
+}
+
+@Test func `上下拼屏时下屏顶部刘海浮窗轻微越过拼缝不误推到上屏应用栏`() {
+    let upperScreen = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+    let lowerScreen = CGRect(x: 252, y: -1329, width: 2056, height: 1329)
+    let upperZone = DockWorkAreaZone(displayUUID: "LG",
+                                     screenFrame: upperScreen,
+                                     usableFrame: CGRect(x: 0, y: 57, width: 2560, height: 1353),
+                                     reservedFrame: CGRect(x: 0, y: 0, width: 2560, height: 57),
+                                     position: .bottom)
+    let allScreens = [upperScreen, lowerScreen]
+    // 下屏顶部的刘海条轻微向上越过 y=0 拼缝 10 点，主体仍在下屏：不得误推上移到上屏。
+    let lowerNotch = CGRect(x: 736, y: -28, width: 1088, height: 38)
+    #expect(DockWorkAreaGeometry.floatingAdjustment(lowerNotch, zones: [upperZone], allScreenFrames: allScreens) == nil)
+    // 上屏底部的浮窗即便带 30 点向下探入下屏的透明阴影，可见主体仍在上屏（>= 20 点）：照常上抬到 57 点。
+    let upperCapsuleWithShadow = CGRect(x: 1180, y: -30, width: 200, height: 56)
+    #expect(DockWorkAreaGeometry.floatingAdjustment(upperCapsuleWithShadow, zones: [upperZone], allScreenFrames: allScreens)
+            == CGPoint(x: 1180, y: 57))
 }

@@ -24,6 +24,12 @@ struct FullscreenReadOnlyCheck {
             output["budgetExhausted"] = sample.budgetExhausted
             output["elapsedMilliseconds"] = sample.elapsedMilliseconds
         } else { output["error"] = "WindowServer 读取失败或本轮取消；未确认。" }
+        // 两种办法必须看到同样的结果；空间接口问不到时如实写出。
+        let started = ProcessInfo.processInfo.systemUptime
+        let spaces = FullscreenSpaceReader.fullscreenDisplays(displays.map(\.id))
+        output["spaceMilliseconds"] = (ProcessInfo.processInfo.systemUptime - started) * 1_000
+        output["spaceFullscreenDisplayIDs"] = spaces.map { $0.sorted() as Any } ?? "接口不可用"
+        if let spaces, let sample, sample.unresolvedDisplayIDs.isEmpty { output["methodsAgree"] = spaces == sample.confirmedDisplayIDs }
         let encoded = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys, .prettyPrinted])
         print(String(decoding: encoded, as: UTF8.self))
     }

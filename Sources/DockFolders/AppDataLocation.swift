@@ -14,6 +14,4 @@ enum AppDataLocation {
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("DockApex", isDirectory: true)
     }
-
-    static var diagnosticsDirectory: URL { dataDirectory.appendingPathComponent("Diagnostics", isDirectory: true) }
 }

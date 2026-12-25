@@ -12,7 +12,7 @@ struct WindowServiceChecks {
         let application = NSApplication.shared
         if arguments.contains("--fixture") {
             application.setActivationPolicy(.regular)
-            let delegate = FixtureDelegate(minimized: arguments.contains("--minimized"))
+            let delegate = FixtureDelegate(minimized: arguments.contains("--minimized"), slowAccessibility: arguments.contains("--slow-ax"))
             fixtureDelegate = delegate
             application.delegate = delegate
             application.run()
@@ -20,7 +20,7 @@ struct WindowServiceChecks {
         }
         guard let index = arguments.firstIndex(where: { $0 == "--inspect" || $0 == "--exercise" || $0 == "--responsiveness" }),
               arguments.indices.contains(index + 1), let pid = Int32(arguments[index + 1]) else {
-            print("用法：WindowServiceChecks --fixture [--minimized] | --inspect PID | --exercise PID | --responsiveness PID")
+            print("用法：WindowServiceChecks --fixture [--minimized] [--slow-ax] | --inspect PID | --exercise PID | --responsiveness PID")
             return
         }
         application.setActivationPolicy(.prohibited)
@@ -53,15 +53,26 @@ struct WindowServiceChecks {
             guard initial.windows.count == 2, initial.windows.allSatisfy(\.isMinimized) else {
                 print("未验证：需要 --fixture --minimized 创建的两个已最小化窗口。"); exit(3)
             }
+            // --slow-ax 夹具还原后还要忙一阵，复核读不全就稍等重读。
+            func settledScan() async -> AppWindowSnapshot {
+                var snapshot = await reader.scan(processIdentifier: pid, applicationName: "窗口测试夹具")
+                for _ in 0..<5 where !snapshot.isComplete {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    snapshot = await reader.scan(processIdentifier: pid, applicationName: "窗口测试夹具")
+                }
+                return snapshot
+            }
+            let restoreStart = Date()
             let restored = await reader.restoreIfAllMinimized(processIdentifier: pid, applicationName: "窗口测试夹具")
-            let afterFirst = await reader.scan(processIdentifier: pid, applicationName: "窗口测试夹具")
+            print("恢复结果：成功=\(restored.succeeded)，\(restored.errorDescription ?? "")用时 \(Int(Date().timeIntervalSince(restoreStart) * 1000))ms")
+            let afterFirst = await settledScan()
             output(afterFirst, label: "restored-one")
             guard restored.succeeded, afterFirst.windows.filter({ !$0.isMinimized }).count == 1,
                   let remaining = afterFirst.windows.first(where: \.isMinimized) else {
                 print("失败：全部最小化时未恢复恰好一个窗口。"); exit(4)
             }
             let raised = await reader.raise(windowID: remaining.id, processIdentifier: pid)
-            let afterSecond = await reader.scan(processIdentifier: pid, applicationName: "窗口测试夹具")
+            let afterSecond = await settledScan()
             output(afterSecond, label: "selected-second")
             guard raised.succeeded, afterSecond.windows.allSatisfy({ !$0.isMinimized }) else {
                 print("失败：选择另一个窗口后未恢复该窗口。"); exit(5)
@@ -91,16 +102,26 @@ struct WindowServiceChecks {
     }
 }
 
+/// 模拟点图标时应用正忙着自己还原窗口：AX 改最小化照常生效，但回话晚于 0.2 秒的 AX 超时。
+private final class SlowAccessibilityWindow: NSWindow {
+    override func setAccessibilityMinimized(_ minimized: Bool) {
+        super.setAccessibilityMinimized(minimized)
+        Thread.sleep(forTimeInterval: 0.6)
+    }
+}
+
 @MainActor
 private final class FixtureDelegate: NSObject, NSApplicationDelegate {
     private let minimized: Bool
+    private let slowAccessibility: Bool
     private var windows: [NSWindow] = []
 
-    init(minimized: Bool) { self.minimized = minimized }
+    init(minimized: Bool, slowAccessibility: Bool) { self.minimized = minimized; self.slowAccessibility = slowAccessibility }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         for index in 1...2 {
-            let window = NSWindow(contentRect: NSRect(x: 300 + index * 100, y: 400 + index * 50, width: 360, height: 220), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            let windowClass: NSWindow.Type = slowAccessibility ? SlowAccessibilityWindow.self : NSWindow.self
+            let window = windowClass.init(contentRect: NSRect(x: 300 + index * 100, y: 400 + index * 50, width: 360, height: 220), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = "DockFolders 测试窗口 \(index)"
             window.isReleasedWhenClosed = false
             let label = NSTextField(labelWithString: "可控测试窗口 \(index)，没有用户数据。")
@@ -109,7 +130,8 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
             windows.append(window)
         }
-        NSApp.activate()
+        // 慢回复模式不抢前台，免得打断正在用电脑的人。
+        if !slowAccessibility { NSApp.activate() }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(500))
             if minimized { for window in windows { window.miniaturize(nil) } }

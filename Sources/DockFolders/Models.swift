@@ -13,6 +13,12 @@ struct DockDisplayItem {
     var acceptsFileDrops = true
     /// 分组的成员数；拖叠加入分组时据此算出新成员落在分组图标的哪一格。
     var memberCount = 0
+    /// 占几格（小组件可为 2 格、4 格）；图标恒为 1。
+    var span = 1
+    /// 叠在图像上的动画图层（小组件的气泡等），按图像的点尺寸搭好，随条目缩放；动画由系统渲染进程跑，不占主线程。
+    var liveLayer: CALayer? = nil
+    /// 画面马上就到（最小化窗口正在截图）：刚入栏时先占位不露面，等画面到了再淡入。
+    var awaitsArtwork = false
 }
 
 struct DockExternalDrop: Sendable {
@@ -25,42 +31,6 @@ struct DockExternalDrop: Sendable {
 }
 
 enum DockDisplaySection: Sendable { case applications, running, recent, files }
-
-struct GroupConfiguration: Codable {
-    var version = 1
-    var groups: [AppGroup] = []
-}
-
-@MainActor
-final class GroupStore {
-    let root: URL
-    private(set) var groups: [AppGroup] = []
-    private var configurationURL: URL { root.appendingPathComponent("groups.json") }
-
-    init(root: URL) throws {
-        self.root = root
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: configurationURL.path) {
-            let configuration = try JSONDecoder().decode(GroupConfiguration.self, from: Data(contentsOf: configurationURL))
-            guard configuration.version == 1 else {
-                throw DockFoldersError.message("配置来自较新的版本，暂时不能读取。")
-            }
-            groups = configuration.groups
-        }
-    }
-
-    func save(_ groups: [AppGroup]) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(GroupConfiguration(groups: groups))
-        if FileManager.default.fileExists(atPath: configurationURL.path) {
-            let previous = try Data(contentsOf: configurationURL)
-            try previous.write(to: root.appendingPathComponent("groups.previous.json"), options: .atomic)
-        }
-        try data.write(to: configurationURL, options: .atomic)
-        self.groups = groups
-    }
-}
 
 enum DockFoldersError: LocalizedError {
     case message(String)
@@ -117,6 +87,18 @@ final class ShelfStore {
         try encoder.encode(archive).write(to: fileURL, options: .atomic)
         previous = archive.previous
         configuration = next
+    }
+
+    /// 收纳栏自己收进、移走文件，不算用户的一步操作：不占用撤销，撤销别的改动时也不会把它们退回去。
+    /// 撤销快照里的收纳栏与现在不同，说明上一步就是用户改的收纳栏，快照保持不动，仍能撤销。
+    func saveAutomaticChange(_ module: ShelfModule) throws {
+        var next = configuration
+        guard let index = next.modules?.firstIndex(where: { $0.uuid == module.uuid }), let old = next.modules?[index] else { return }
+        next.modules?[index] = module
+        let kept = previous
+        if let place = previous?.modules?.firstIndex(where: { $0.uuid == module.uuid }), let snapshot = previous?.modules?[place],
+           snapshot.hasSameShelfContent(as: old) { previous?.modules?[place].copyShelfContent(from: module) }
+        do { try save(next, recordUndo: false) } catch { previous = kept; throw error }
     }
 
     func undo() throws {

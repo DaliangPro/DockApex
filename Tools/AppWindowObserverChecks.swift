@@ -47,7 +47,7 @@ struct AppWindowObserverChecks {
         var changes = 0
         var trace: [[String: Any]] = []
         let started = Date()
-        service.onChange = {
+        service.onChange = { _ in
             changes += 1
             trace.append([
                 "elapsedMilliseconds": Date().timeIntervalSince(started) * 1_000,

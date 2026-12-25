@@ -29,16 +29,6 @@ struct AppWindowInfo: Identifiable, Equatable, Sendable {
     }
 }
 
-struct AppWindowMinimizationEvent: Sendable {
-    let application: AppReference
-    let windowID: String
-    let isMinimized: Bool
-    let previousWindow: AppWindowInfo?
-    let occurredAt: Date
-    let cgWindowID: CGWindowID?
-    let notificationWindowID: String
-}
-
 private enum AppWindowNumber {
     static func read(_ element: AXUIElement) -> CGWindowID? {
         typealias Getter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> Int32
@@ -261,29 +251,45 @@ actor AppWindowReader {
             return AppWindowActionResult(succeeded: false, errorDescription: "窗口已关闭，请重新打开菜单。")
         }
         AXUIElementSetMessagingTimeout(window, timeout)
+        let cancelled = AppWindowActionResult(succeeded: false, errorDescription: nil)
         var minimized: CFTypeRef?
-        let read = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
+        guard let read = await retryingTimeouts(pid: pid, token: token, {
+            AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
+        }) else { return cancelled }
         if read == .success, (minimized as? Bool) == true {
-            let result = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            var result = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            // 超时不等于没做：点图标时应用常正忙着自己还原窗口，请求照样生效、只是回话晚；回读到不再最小化就算成。
+            if result == .cannotComplete {
+                guard let confirmed = await retryingTimeouts(pid: pid, token: token, {
+                    var value: CFTypeRef?
+                    let status = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value)
+                    return status == .success && (value as? Bool) == true ? .cannotComplete : status
+                }) else { return cancelled }
+                result = confirmed
+            }
             guard result == .success else { return AppWindowActionResult(succeeded: false, errorDescription: describe(result)) }
         }
-        var result = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        // Genie 动画期间，窗口可能已解除最小化但暂时不接受 Raise；短暂重试仍不占主线程。
-        for _ in 0..<3 where result == .cannotComplete {
-            do { try await Task.sleep(for: .milliseconds(120)) } catch {
-                return AppWindowActionResult(succeeded: false, errorDescription: nil)
-            }
-            guard !Task.isCancelled, AppWindowProcessIdentity.token(pid) == token else {
-                return AppWindowActionResult(succeeded: false, errorDescription: nil)
-            }
-            result = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        }
+        // Genie 动画期间，窗口可能已解除最小化但暂时不接受 Raise。
+        guard let result = await retryingTimeouts(pid: pid, token: token, {
+            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }) else { return cancelled }
         // 部分应用只接受 AXMain；两者均不支持时保留错误，不把进程激活冒充窗口抬升。
         if result != .success {
             let mainResult = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
             return AppWindowActionResult(succeeded: mainResult == .success, errorDescription: mainResult == .success ? nil : describe(result))
         }
         return AppWindowActionResult(succeeded: true, errorDescription: nil)
+    }
+
+    /// 应用忙时 AX 请求会超时（.cannotComplete）；隔 120 毫秒再试，最多 6 次，等待不占主线程。取消或进程已换返回 nil。
+    private func retryingTimeouts(pid: pid_t, token: String, _ attempt: () -> AXError) async -> AXError? {
+        var result = attempt()
+        for _ in 0..<6 where result == .cannotComplete {
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return nil }
+            guard !Task.isCancelled, AppWindowProcessIdentity.token(pid) == token else { return nil }
+            result = attempt()
+        }
+        return result
     }
 
     /// 按窗口自己的关闭按钮，与点红色按钮相同：有未存内容时由应用自己弹出存储提示，窗口留着。
@@ -346,11 +352,11 @@ final class AppWindowService {
     static func minimizedKeys(_ windows: [AppWindowInfo]) -> [String] {
         windows.filter(\.isMinimized).map { $0.id + "\t" + $0.title }
     }
-    /// 最小化通知不等 60ms 列表去抖，避免窗口消失后再开始过渡。
-    var onMinimizationEvent: ((AppWindowMinimizationEvent) -> Void)?
-    /// 返回 true 表示先播放截图恢复动画，再调用 completion 执行真实 AX 恢复。
-    var animateRestore: ((AppReference, AppWindowInfo, @escaping () -> Void) -> Bool)?
+    /// 某个 App 换了正在用的窗口，或关掉了窗口（⌥Tab 记最近用过的窗口）。
+    var onWindowFocused: (() -> Void)?
+    var log: ((String) -> Void)?
     private(set) var accessibilityEventCount = 0
+    private(set) var dragDeferredRefreshes = 0
     private(set) var accessibilityEventsByNotification: [String: Int] = [:]
 
     var cachedSnapshots: [AppWindowCacheEntry] {
@@ -412,8 +418,10 @@ final class AppWindowService {
     fileprivate func receiveAccessibilityChange(processIdentifier pid: pid_t, notification: String, windowID rawWindowID: String, cgWindowID: CGWindowID?) {
         accessibilityEventCount += 1
         accessibilityEventsByNotification[notification, default: 0] += 1
-        guard let app = tracked[pid], ShelfAppActions.running(app)?.processIdentifier == pid,
+        // 观察器已绑定进程号与启动令牌；移动事件不能再同步查询LaunchServices。
+        guard let app = tracked[pid],
               let token = trackedTokens[pid], AppWindowProcessIdentity.token(pid) == token else { return }
+        if [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXUIElementDestroyedNotification].contains(notification) { onWindowFocused?() }
         if notification == kAXWindowMiniaturizedNotification || notification == kAXWindowDeminiaturizedNotification {
             let minimized = notification == kAXWindowMiniaturizedNotification
             let previousWindow = cache[app.path]?.snapshot.windows.first(where: { $0.id == rawWindowID })
@@ -428,12 +436,9 @@ final class AppWindowService {
                     snapshot: AppWindowSnapshot(processIdentifier: pid, windows: nextWindows,
                         hasAccessibilityPermission: entry.snapshot.hasAccessibilityPermission,
                         errorDescription: entry.snapshot.errorDescription, updatedAt: Date(), isComplete: entry.snapshot.isComplete), processIdentity: entry.processIdentity)
-                // 先让栏内出现真实最小化窗口入口，后取动画终点；完整 AX 复查仍由下方去抖执行。
+                // 先让栏内出现真实最小化窗口入口；完整 AX 复查仍由下方去抖执行。
                 onChange?(true)
             }
-            onMinimizationEvent?(AppWindowMinimizationEvent(application: app, windowID: windowID,
-                isMinimized: minimized, previousWindow: previousWindow, occurredAt: Date(),
-                cgWindowID: cgWindowID ?? previousWindow?.cgWindowID, notificationWindowID: rawWindowID))
         }
         if notification == kAXUIElementDestroyedNotification, let entry = cache[app.path] {
             let windows = entry.snapshot.windows.filter { $0.id != rawWindowID && (cgWindowID == nil || $0.cgWindowID != cgWindowID) }
@@ -448,6 +453,16 @@ final class AppWindowService {
         guard observerRefreshes[pid] == nil else { return }
         observerRefreshes[pid] = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+            // 移动/缩放已由轻量几何子进程跟随；完整AX窗口复查留到松手后。
+            var waitedForPointer = false
+            while CGEventSource.buttonState(.combinedSessionState, button: .left) {
+                if !waitedForPointer { self?.dragDeferredRefreshes += 1 }
+                waitedForPointer = true
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            if waitedForPointer {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
             guard let self else { return }
             observerRefreshes[pid] = nil
             guard tracked[pid]?.path == app.path, trackedTokens[pid] == token else { return }
@@ -476,10 +491,10 @@ final class AppWindowService {
         requestIDs[identity] = requestID
         pending[identity] = Task { [weak self, reader] in
             guard !Task.isCancelled else { return }
-            let scanned = await reader.scan(processIdentifier: pid, applicationName: app.name)
+            let scanned = await reader.scan(processIdentifier: pid, applicationName: ShelfAppActions.displayName(app))
             guard let self, requestIDs[identity] == requestID else { return }
             guard !Task.isCancelled, tracked[pid]?.path == app.path,
-                  ShelfAppActions.running(app)?.processIdentifier == pid,
+                  trackedTokens[pid] == token,
                   AppWindowProcessIdentity.token(pid) == token else {
                 cancelRequest(identity, message: "应用已退出或已重新启动，请重新打开菜单。")
                 return
@@ -512,7 +527,8 @@ final class AppWindowService {
         for callback in callbacks { callback(result) }
     }
 
-    func select(_ window: AppWindowInfo, in app: AppReference, interaction existing: ShelfInteractionToken? = nil) {
+    /// reportsFailure 为 false 时失败只记日志：点图标时的补恢复只是兜底，应用多半会自己还原窗口，原生 Dock 也不为此弹窗。
+    func select(_ window: AppWindowInfo, in app: AppReference, interaction existing: ShelfInteractionToken? = nil, reportsFailure: Bool = true) {
         let interaction = existing ?? ShelfInteractionCoordinator.shared.begin(app)
         guard ShelfInteractionCoordinator.shared.permits(interaction),
               let running = ShelfAppActions.running(app), let token = AppWindowProcessIdentity.token(running.processIdentifier),
@@ -535,12 +551,12 @@ final class AppWindowService {
                     if let current = ShelfAppActions.running(app), current.processIdentifier == pid { NSApp.yieldActivation(to: current); current.activate() }
                     refresh(app)
                 } else if let message = result.errorDescription {
-                    ShelfAppActions.showError(title: "无法显示“\(window.title)”", message: message)
+                    log?("显示窗口失败：\(app.name)，\(message)")
+                    if reportsFailure { ShelfAppActions.showError(title: "无法显示“\(window.title)”", message: message) }
                 }
             }
             ShelfInteractionCoordinator.shared.track(task, for: interaction)
         }
-        if window.isMinimized, animateRestore?(app, window, performRestore) == true { return }
         performRestore()
     }
 
@@ -563,7 +579,7 @@ final class AppWindowService {
             guard let self, ShelfInteractionCoordinator.shared.permits(interaction),
                   snapshot.isComplete, !snapshot.windows.isEmpty, snapshot.windows.allSatisfy(\.isMinimized),
                   let target = snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first(where: \.isMain) ?? snapshot.windows.first else { return }
-            select(target, in: app, interaction: interaction)
+            select(target, in: app, interaction: interaction, reportsFailure: false)
         }
         if let snapshot = cachedWindows(for: app), Date().timeIntervalSince(snapshot.updatedAt) < 0.5, snapshot.isComplete {
             restore(snapshot)
@@ -575,47 +591,6 @@ final class AppWindowService {
 
 }
 
-@MainActor
-final class ShelfWindowMenu: NSMenu, NSMenuDelegate {
-    private let application: AppReference
-
-    init(application: AppReference) {
-        self.application = application
-        super.init(title: "窗口")
-        delegate = self
-        populate(AppWindowService.shared.cachedWindows(for: application))
-    }
-
-    required init(coder: NSCoder) { fatalError("不支持从归档载入菜单") }
-
-    func menuWillOpen(_ menu: NSMenu) {
-        AppWindowService.shared.refresh(application) { [weak self] snapshot in self?.populate(snapshot) }
-    }
-
-    private func populate(_ snapshot: AppWindowSnapshot?) {
-        removeAllItems()
-        guard let snapshot else { addStatus("正在读取窗口…"); return }
-        for window in snapshot.windows {
-            let item = ShelfMenuItem(window.title) { [application] in AppWindowService.shared.select(window, in: application) }
-            if window.isMinimized {
-                item.image = NSImage(systemSymbolName: "diamond.fill", accessibilityDescription: "已最小化")
-                item.image?.size = NSSize(width: 10, height: 10)
-            } else if window.isFocused || window.isMain { item.state = .on }
-            addItem(item)
-        }
-        if let error = snapshot.errorDescription {
-            if !items.isEmpty { addItem(.separator()) }
-            addStatus(error)
-        } else if snapshot.windows.isEmpty { addStatus("没有打开的窗口") }
-    }
-
-    private func addStatus(_ title: String) {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        addItem(item)
-    }
-}
-
 /// 顶层右键菜单直接展示窗口；保留菜单实例后再异步更新，不切换到系统 Dock。
 @MainActor
 final class ShelfApplicationMenu: NSMenu, NSMenuDelegate {
@@ -624,19 +599,37 @@ final class ShelfApplicationMenu: NSMenu, NSMenuDelegate {
     private let onWindowSelected: (() -> Void)?
     /// 窗口列表在打开后补全时通知（弹出框菜单据此重排）。
     var onItemsChanged: (() -> Void)?
+    /// “登录时打开”：打开菜单时先按上次读到的勾选，后台读到不同再改。
+    weak var loginItem: NSMenuItem?
+    /// 菜单伸出应用栏端头时放进留白的按钮（访达的几个常用文件夹）。
+    var endButtons: [GlassOptionButton] = []
+    /// 菜单按“没有响应”排布时不列窗口：向它查窗口只会等到超时。
+    private var listsWindows = false
 
     init(application: AppReference, onWindowSelected: (() -> Void)? = nil) {
         self.application = application
         self.onWindowSelected = onWindowSelected
-        super.init(title: application.name)
+        super.init(title: ShelfAppActions.displayName(application))
         delegate = self
     }
     required init(coder: NSCoder) { fatalError("不支持从归档载入菜单") }
 
-    func installCachedWindows() { install(AppWindowService.shared.cachedWindows(for: application)) }
+    func installCachedWindows() { listsWindows = true; install(AppWindowService.shared.cachedWindows(for: application)) }
+
+    /// 按住 Option 时顶替前一项。
+    func addAlternate(_ item: NSMenuItem) {
+        item.isAlternate = true; item.keyEquivalentModifierMask = .option
+        items.last?.keyEquivalentModifierMask = []
+        addItem(item)
+    }
 
     func menuWillOpen(_ menu: NSMenu) {
-        guard ShelfAppActions.running(application) != nil else { return }
+        AppLoginItems.refresh { [weak self] in
+            guard let self, let loginItem = self.loginItem else { return }
+            loginItem.state = AppLoginItems.contains(self.application.appURL) ? .on : .off
+            self.onItemsChanged?()
+        }
+        guard listsWindows, ShelfAppActions.running(application) != nil else { return }
         AppWindowService.shared.refresh(application) { [weak self] snapshot in self?.install(snapshot) }
     }
 
@@ -662,7 +655,7 @@ final class ShelfApplicationMenu: NSMenu, NSMenuDelegate {
             installedWindows.append(status)
         }
         guard !installedWindows.isEmpty else { return }
-        installedWindows.insert(.separator(), at: 0)
-        for (offset, item) in installedWindows.enumerated() { insertItem(item, at: min(1 + offset, numberOfItems)) }
+        installedWindows.append(.separator())
+        for (offset, item) in installedWindows.enumerated() { insertItem(item, at: min(offset, numberOfItems)) }
     }
 }

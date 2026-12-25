@@ -12,9 +12,9 @@ enum DockPressDarkening {
             CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
                       space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         }
-        // 沿用图标自己的 RGB 色彩空间；建不出 8 位上下文（App 图标多为 16 位扩展 sRGB）时退回 Display P3：
-        // 与 sRGB 同一条传递曲线，乘 0.4 的效果一致，又不裁掉广色域颜色。
-        let own = image.colorSpace.flatMap { $0.model == .rgb ? context($0) : nil }
+        // 沿用图标自己的非扩展范围 RGB 色彩空间；16 位扩展范围 sRGB（usesExtendedRange）建 8 位整数位图会触发 CoreGraphics 报错，
+        // 直接退回 Display P3：与 sRGB 同一条传递曲线，乘 0.4 的效果一致，又不裁掉广色域颜色。
+        let own = image.colorSpace.flatMap { ($0.model == .rgb && !CGColorSpaceUsesExtendedRange($0)) ? context($0) : nil }
         guard let context = own ?? context(CGColorSpace(name: CGColorSpace.displayP3)!) else { return nil }
         let rect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         context.draw(image, in: rect)

@@ -5,21 +5,23 @@ set -u
 dockfolders_root="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 dockfolders_main="$dockfolders_root/build/DockFolders.app/Contents/MacOS/DockFolders"
 dockfolders_restore_agent="$dockfolders_root/build/DockFolders.app/Contents/Resources/DockRestoreAgent"
-dockfolders_host_status=69
 dockfolders_legacy_status=69
 dockfolders_region_status=69
 
-printf '\n第一步：正常退出主应用，并条件恢复原生 Dock 分组……\n'
-if [[ -x "$dockfolders_main" ]]; then
-  # 旧主程序不识别 CLI 时会直接打开应用；先核对命令标记，避免误启动旧版本。
-  if /usr/bin/strings "$dockfolders_main" | /usr/bin/grep -F -- '--restore-native-host' >/dev/null; then
-    "$dockfolders_main" --restore-native-host --data-directory "$dockfolders_root/Data"
-    dockfolders_host_status=$?
-  else
-    printf '当前主程序没有原生分组恢复命令。请先在项目目录运行 bash build.sh。\n'
+printf '\n第一步：正常退出主应用……\n'
+# 窗口列表子进程用的是同一个程序、带启动参数，主应用退出时它自己会退出，不算在内。
+dockfolders_running() { /usr/bin/pgrep -f "^$dockfolders_main\$" >/dev/null; }
+dockfolders_quit_status=0
+if dockfolders_running; then
+  /usr/bin/osascript -e 'tell application id "io.daliang.dockfolders" to quit' >/dev/null 2>&1
+  for ((dockfolders_wait = 0; dockfolders_wait < 100; dockfolders_wait++)); do
+    dockfolders_running || break
+    sleep 0.1
+  done
+  if dockfolders_running; then
+    dockfolders_quit_status=75
+    printf '等待主应用正常退出超过 10 秒，没有强制结束它。请在“活动监视器”里强制退出后再试。\n'
   fi
-else
-  printf '找不到可执行的主程序：\n%s\n请先在项目目录运行 bash build.sh。\n' "$dockfolders_main"
 fi
 
 printf '\n第二步：条件恢复本工具登记的系统预留区……\n'
@@ -36,19 +38,16 @@ else
   printf '找不到可执行的旧配置恢复程序：\n%s\n' "$dockfolders_restore_agent"
 fi
 
-if [[ "$dockfolders_host_status" -eq 0 && "$dockfolders_region_status" -eq 0 && "$dockfolders_legacy_status" -eq 0 ]]; then
+if [[ "$dockfolders_quit_status" -eq 0 && "$dockfolders_region_status" -eq 0 && "$dockfolders_legacy_status" -eq 0 ]]; then
   dockfolders_restore_status=0
-  printf '\n三项恢复检查均已完成；具体恢复结果以上方核对为准。\n'
+  printf '\n恢复检查均已完成；具体恢复结果以上方核对为准。\n'
 else
-  dockfolders_restore_status="$dockfolders_host_status"
+  dockfolders_restore_status="$dockfolders_quit_status"
   if [[ "$dockfolders_restore_status" -eq 0 ]]; then dockfolders_restore_status="$dockfolders_legacy_status"; fi
   if [[ "$dockfolders_restore_status" -eq 0 ]]; then dockfolders_restore_status="$dockfolders_region_status"; fi
-  printf '\n恢复尚未全部完成：原生分组 %s；系统预留区 %s；隐藏配置 %s。\n' "$dockfolders_host_status" "$dockfolders_region_status" "$dockfolders_legacy_status"
+  printf '\n恢复尚未全部完成：退出主应用 %s；系统预留区 %s；隐藏配置 %s。\n' "$dockfolders_quit_status" "$dockfolders_region_status" "$dockfolders_legacy_status"
 fi
-printf '\n原生分组记录：%s\n原生布局备份：%s\n旧隐藏配置备份：%s\n' \
-  "$dockfolders_root/Data/native-host-session.plist" \
-  "$dockfolders_root/Data/Backups" \
-  "$dockfolders_root/Data/NativeDockRecovery"
+printf '\n隐藏配置备份：%s\n' "$dockfolders_root/Data/NativeDockRecovery"
 printf '恢复记录和备份均会保留，不会删除分组数据。\n'
 
 if [[ -t 0 ]]; then

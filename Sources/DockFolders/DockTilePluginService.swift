@@ -87,11 +87,23 @@ final class DockTilePluginService {
 
     private func reload(name: String) {
         guard let path = hosted[name]?.app, let directory,
-              let image = NSImage(contentsOf: directory.appendingPathComponent(name)) else { return }
-        image.size = NSSize(width: 128, height: 128)
+              let image = Self.image(at: directory.appendingPathComponent(name)) else { return }
         images[path] = image
         // 不在显示的插件（如退出了的“时钟”每分钟重画）只更新留存的画面，不刷新应用栏。
         if shownApps.contains(path) { onChange?(path) }
+    }
+
+    /// 插件存的图是 512 像素，应用里最大只用到 128 点（256 像素）：读入时就缩好，不为每个 App 留着四倍大的原图。
+    private static func image(at url: URL) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let full = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let size = NSSize(width: 128, height: 128), side = 256
+        guard full.width > side, full.height > side, let space = full.colorSpace,
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return NSImage(cgImage: full, size: size) }
+        context.interpolationQuality = .high
+        context.draw(full, in: CGRect(x: 0, y: 0, width: side, height: side))
+        return context.makeImage().map { NSImage(cgImage: $0, size: size) }
     }
 
     private func plugin(for appPath: String) -> (path: String, stamp: String)? {

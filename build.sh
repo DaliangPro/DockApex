@@ -19,11 +19,6 @@ cp "$dockfolders_root/Resources/DockFolders.icns" "$dockfolders_app/Contents/Res
 
 xcrun swiftc -O -swift-version 6 -strict-concurrency=complete -target arm64-apple-macosx14.0 \
   -module-cache-path "$dockfolders_build/module-cache" \
-  -framework AppKit "$dockfolders_root"/Sources/GroupEntry/*.swift \
-  -o "$dockfolders_app/Contents/Resources/GroupEntry"
-
-xcrun swiftc -O -swift-version 6 -strict-concurrency=complete -target arm64-apple-macosx14.0 \
-  -module-cache-path "$dockfolders_build/module-cache" \
   -framework AppKit "$dockfolders_root"/Sources/DockTileHost/*.swift \
   -o "$dockfolders_app/Contents/Resources/DockTileHost"
 
@@ -62,8 +57,13 @@ info = {
     'LSUIElement': True,
     'NSHighResolutionCapable': True,
     'NSHumanReadableCopyright': '© 2026 DaliangPro. All rights reserved.',
-    'NSAppleEventsUsageDescription': '清倒废纸篓时要请访达执行，与系统 Dock 相同。',
-    'CFBundleURLTypes': [{'CFBundleURLName': 'DockApex 分组', 'CFBundleURLSchemes': ['dockfolders']}]
+    'NSAppleEventsUsageDescription': '查看和清空废纸篓要请访达执行。',
+    'NSCalendarsFullAccessUsageDescription': '“今天”小组件要读取日程，显示离开会还有多久并一键进会；不会修改日历。',
+    'NSCalendarsUsageDescription': '“今天”小组件要读取日程，显示离开会还有多久并一键进会；不会修改日历。',
+    'NSRemindersFullAccessUsageDescription': '“今天”小组件要显示今天到期和逾期的待办；只在你点圆圈时把那一条标成完成。',
+    'NSRemindersUsageDescription': '“今天”小组件要显示今天到期和逾期的待办；只在你点圆圈时把那一条标成完成。',
+    'NSLocationUsageDescription': '“天气”小组件用大概位置查当地天气；也可以不允许，自己选城市。',
+    'NSLocationWhenInUseUsageDescription': '“天气”小组件用大概位置查当地天气；也可以不允许，自己选城市。'
 }
 if root:
     info['WorkspaceRoot'] = root
@@ -80,7 +80,7 @@ if [ "$dockfolders_identity" = - ] && security find-identity -v -p codesigning |
   dockfolders_identity="Muse Local"
 fi
 # 辅助程序先用同一身份签名，再签应用包。
-for dockfolders_helper in GroupEntry DockTileHost DockRestoreAgent; do
+for dockfolders_helper in DockTileHost DockRestoreAgent; do
   codesign --force --sign "$dockfolders_identity" "$dockfolders_app/Contents/Resources/$dockfolders_helper"
 done
 codesign --force --sign "$dockfolders_identity" --identifier io.daliang.dockfolders "$dockfolders_app"

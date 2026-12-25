@@ -83,9 +83,84 @@ struct ShelfOptions: Codable, Equatable, Sendable {
     var minimizeToApplication: Bool?
     var displayMode: DockDisplayMode?
     var displayUUID: String?
-    var reserveWindowSpace: Bool?
+    /// AI 做完时从图标上弹提示；nil 为开。
+    var agentNotices: Bool?
+    /// ⌥Tab 切换窗口；nil 为开。
+    var windowSwitcher: Bool?
+    /// 右键访达时图标旁边放哪几个文件夹（路径）；nil 为桌面、文稿、下载，见 FinderFolders。
+    var finderFolders: [String]?
 }
 
+
+/// 应用栏上的小组件。种类用字符串保存：读到以后版本才有的种类时原样保留、只是不显示，配置照常可读。
+extension ShelfModule {
+    func hasSameShelfContent(as other: ShelfModule) -> Bool {
+        files == other.files && fileDates == other.fileDates && autoFiles == other.autoFiles && unseen == other.unseen && autoIntake == other.autoIntake
+    }
+    mutating func copyShelfContent(from other: ShelfModule) {
+        files = other.files; fileDates = other.fileDates; autoFiles = other.autoFiles; unseen = other.unseen; autoIntake = other.autoIntake
+    }
+}
+
+struct ShelfModule: Codable, Equatable, Identifiable, Sendable {
+    /// 只看一项（CPU 或内存）的水箱。
+    static let systemStatus = "system-status"
+    /// 几项一起看的圆环。
+    static let systemOverview = "system-overview"
+    static let fileShelf = "file-shelf"
+    static let shortcuts = "shortcuts"
+    static let nextMeeting = "next-meeting"
+    static let disks = "disks"
+    static let aiUsage = "ai-usage"
+    static let quickControls = "quick-controls"
+    static let sound = "sound"
+    static let weather = "weather"
+    static let clock = "clock"
+    static let timer = "timer"
+    static let batteries = "batteries"
+    static let days = "days"
+
+    var uuid: UUID
+    var kind: String
+    /// 占几格：1、2 或 4；只在应用栏位于底部时生效，左右两侧一律按 1 格显示。
+    var span: Int
+    /// 收纳栏里的文件路径（只记引用），最新收进的在前。
+    var files: [String]?
+    /// 收纳栏各文件收进的时间（1970 年起的秒数）。
+    var fileDates: [String: Double]?
+    /// 收纳栏里自动收进的文件（新截图、新下载）：放一段时间后自己移走；用户拖进来的不在这里，一直留着。
+    var autoFiles: [String]?
+    /// 收纳栏里还没看过的新文件：栏上和面板里带一个强调色小点。
+    var unseen: [String]?
+    /// 收纳栏是否已开始自动收件：第一次点开或拖入文件时打开，此后每次启动都收。
+    var autoIntake: Bool?
+    /// 快捷指令小组件上依次排列的快捷指令名称。
+    var shortcuts: [String]?
+    /// 各个按钮的图标（系统符号名）和颜色（按钮颜色表里的序号），与 shortcuts 同样排列；空字符串、-1 或缺少时用默认的。
+    var shortcutIcons: [String]?
+    var shortcutColors: [Int]?
+    /// AI 用量栏上勾了哪几家（见 AIUsageChoice）；日期倒计时定住的那一个（id，nil 为最近的）；系统状态小组件显示什么："cpu"、"memory"；1.15 以前 nil 表示全部，读到时改成全局状态（见 normalize）。
+    var display: String?
+    /// 设备电量栏上不看的设备（名字）；新连上的默认都看。
+    var hiddenDevices: [String]?
+    /// 防休眠上次选的时长（分钟）；nil 为一直开着。
+    var minutes: Int?
+    /// 计时器上次用的时长（秒）；nil 为 5 分钟。
+    var seconds: Int?
+    /// 天气存下的城市（nil 为只看当前位置，没有坐标的那项是当前位置），或时钟里的城市（没有时区的那项是本机）；排第一的显示在栏上。
+    var places: [ShelfPlace]?
+    /// 1.37 以前天气正在看第几个城市，读到时换成排第一（见 settlePlaces）。
+    var placeIndex: Int?
+    /// 放在 App 之间时，前面最近的 App 或分组（固定项，或运行中、最近使用的 App）的条目 id；nil 表示排在分隔线右侧。
+    /// 这只是存储方式：拖动、增删时按统一队列维护（见 ShelfConfiguration.applyLeftSequence），小组件不跟着某个 App 走。
+    var after: String?
+
+    var id: String { "module:" + uuid.uuidString }
+
+    init(uuid: UUID = UUID(), kind: String, span: Int, files: [String]? = nil, shortcuts: [String]? = nil, display: String? = nil) {
+        self.uuid = uuid; self.kind = kind; self.span = span; self.files = files; self.shortcuts = shortcuts; self.display = display
+    }
+}
 
 enum ShelfItem: Codable, Equatable, Identifiable, Sendable {
     case app(AppReference)
@@ -108,6 +183,10 @@ struct ShelfConfiguration: Codable, Equatable, Sendable {
     var options: ShelfOptions?
     var files: [ShelfFile]?
     var recentApplications: [AppReference]?
+    /// 小组件，排在分隔线右侧的文件夹与废纸篓之前；旧版本读到会忽略这一项。
+    var modules: [ShelfModule]?
+    /// 日期倒计时里的日子：几个小组件共用一份，小组件移除后仍留着。
+    var days: [CountdownDay]?
 
     func apps(for id: String) -> [AppReference] {
         guard let item = items.first(where: { $0.id == id }) else { return [] }
@@ -118,6 +197,19 @@ struct ShelfConfiguration: Codable, Equatable, Sendable {
     }
 
     mutating func normalize() {
+        if var list = modules {
+            var seen = Set<UUID>()
+            list = list.filter { seen.insert($0.uuid).inserted }
+            for index in list.indices { list[index].span = [1, 2, 4].contains(list[index].span) ? list[index].span : 1 }
+            // 1.16 起“全部”从系统状态里分出来，单独是全局状态。
+            for index in list.indices where list[index].kind == ShelfModule.systemStatus && list[index].display == nil {
+                list[index].kind = ShelfModule.systemOverview; list[index].span = max(2, list[index].span)
+            }
+            for index in list.indices where list[index].placeIndex != nil { list[index].settlePlaces() }
+            // 1.16 起收纳栏没有大号，原来放大号的改成中号。
+            for index in list.indices where list[index].kind == ShelfModule.fileShelf { list[index].span = min(2, list[index].span) }
+            modules = list.isEmpty ? nil : list
+        }
         var groupIDs = Set<UUID>()
         var memberPaths = Set<String>()
         groups = groups.compactMap { group in
@@ -170,6 +262,50 @@ struct ShelfConfiguration: Codable, Equatable, Sendable {
         items.insert(.group(group.id), at: min(insertion, items.count))
         normalize()
         return groups.contains(where: { $0.id == group.id }) ? group.id : nil
+    }
+
+    /// 应用栏左侧的统一队列：分隔线右侧那组小组件之前的所有条目（固定项、运行中和最近使用的 App、放在其中的小组件），
+    /// 按显示顺序（`shown` 是栏上这些条目）；栏上没显示的固定项按配置顺序补在后面。
+    func leftSequence(shown: [String]) -> [String] {
+        let moduleIDs = Set((modules ?? []).map(\.id))
+        let placed = Set((modules ?? []).filter { $0.after != nil }.map(\.id))
+        let sequence = shown.filter { !moduleIDs.contains($0) || placed.contains($0) }
+        let present = Set(sequence)
+        return sequence + items.map(\.id).filter { !present.contains($0) }
+    }
+
+    /// 把统一队列写回：固定项按队列顺序排；队列里的小组件记下前面最近的 App 或分组（可以是运行中、最近使用的 App），
+    /// 并按队列顺序排在配置最前；不在队列里的小组件排在分隔线右侧，保持原有先后。
+    /// `hidden` 是此刻没显示在栏上的小组件（外接磁盘没插），不在队列里也保留原来的位置。
+    mutating func applyLeftSequence(_ sequence: [String], hidden: Set<String> = []) {
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let queued = Set(sequence)
+        items = sequence.compactMap { byID[$0] } + items.filter { !queued.contains($0.id) }
+        guard var modules else { return }
+        let moduleIDs = Set(modules.map(\.id))
+        var anchor = items.first?.id
+        var placed: [String] = []
+        for id in sequence {
+            if !moduleIDs.contains(id) { anchor = id }
+            else if let index = modules.firstIndex(where: { $0.id == id }) { modules[index].after = anchor; placed.append(id) }
+        }
+        for index in modules.indices where !placed.contains(modules[index].id) && !hidden.contains(modules[index].id) { modules[index].after = nil }
+        self.modules = placed.compactMap { id in modules.first { $0.id == id } } + modules.filter { !placed.contains($0.id) }
+    }
+
+    /// 小组件前面的固定项被移走（移出应用栏、并进分组、分组解散）后，小组件留在原处：
+    /// 原位置上换了新条目（如并成的分组）就接着跟它，否则跟再往前仍在的那一项。跟着运行中 App 的不在这里处理。
+    mutating func keepModulesInPlace(previous: ShelfConfiguration) {
+        guard var modules else { return }
+        let remaining = Set(items.map(\.id)), old = previous.items.map(\.id), oldSet = Set(old)
+        for index in modules.indices {
+            guard let anchor = modules[index].after, oldSet.contains(anchor), !remaining.contains(anchor) else { continue }
+            let before = old.firstIndex(of: anchor).flatMap { old[..<$0].last(where: remaining.contains) }
+            let slot = before.flatMap { id in items.firstIndex { $0.id == id } }.map { $0 + 1 } ?? 0
+            if slot < items.count, !oldSet.contains(items[slot].id) { modules[index].after = items[slot].id }
+            else { modules[index].after = before ?? items.first?.id }
+        }
+        self.modules = modules
     }
 
     mutating func reorder(id: String, insertionIndex: Int) {

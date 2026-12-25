@@ -3,6 +3,41 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 
+/// 直接问窗口服务每块屏当前显示的是不是全屏桌面。它在切换完成的同时就已更新（12-22 实测与切换通知同一毫秒），
+/// 不用等各个应用回答；一次约 1 毫秒，只读。
+enum FullscreenSpaceReader {
+    private typealias Connection = @convention(c) () -> Int32
+    private typealias CurrentSpace = @convention(c) (Int32, CFString) -> UInt64
+    private typealias SpaceType = @convention(c) (Int32, UInt64) -> Int32
+    private struct API: Sendable { let connection: Connection, current: CurrentSpace, type: SpaceType }
+    private static let fullscreenType: Int32 = 4
+    private static let api: API? = {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW | RTLD_LOCAL),
+              let connection = dlsym(handle, "SLSMainConnectionID"),
+              let current = dlsym(handle, "SLSManagedDisplayGetCurrentSpace"),
+              let type = dlsym(handle, "SLSSpaceGetType") else { return nil }
+        return API(connection: unsafeBitCast(connection, to: Connection.self), current: unsafeBitCast(current, to: CurrentSpace.self),
+                   type: unsafeBitCast(type, to: SpaceType.self))
+    }()
+
+    /// 有一块屏问不到就返回 nil，由调用方改用逐个窗口核对的旧办法，不拿半份结果当真。
+    static func fullscreenDisplays(_ displayIDs: [UInt32]) -> Set<UInt32>? {
+        guard let api, !displayIDs.isEmpty else { return nil }
+        let connection = api.connection()
+        guard connection != 0 else { return nil }
+        var result = Set<UInt32>()
+        for id in displayIDs {
+            guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+                  let name = CFUUIDCreateString(nil, uuid) else { return nil }
+            let space = api.current(connection, name)
+            guard space != 0 else { return nil }
+            if api.type(connection, space) == fullscreenType { result.insert(id) }
+        }
+        return result
+    }
+}
+
+/// 优先看各屏当前是不是全屏桌面（FullscreenSpaceReader）。各屏共用一组桌面或接口不可用时，
 /// 先筛选当前各屏可见的整屏/硬件安全区窗口，再在后台读取对应窗口的 AXFullScreen。
 /// 不读取窗口名称、不控制其他应用，也不把普通最大化窗口误当成真正全屏。
 @MainActor
@@ -15,6 +50,7 @@ final class FullscreenTracker {
     var activeDisplayIDs: [UInt32] { latest.sorted() }
     private var sampling: Task<Void, Never>?
     private var samplingWorker: Task<FullscreenWindowSample?, Never>?
+    private var followUp: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var needsResample = false
     init(onChanged: @escaping (Set<UInt32>) -> Void) { self.onChanged = onChanged }
@@ -23,7 +59,11 @@ final class FullscreenTracker {
         generation &+= 1
         for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.sample() }
+                let switched = name == NSWorkspace.activeSpaceDidChangeNotification
+                Task { @MainActor [weak self] in
+                    self?.sample()
+                    if switched { self?.resampleSoon() }
+                }
             })
         }
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
@@ -39,11 +79,22 @@ final class FullscreenTracker {
         timer?.invalidate(); timer = nil
         sampling?.cancel(); sampling = nil; needsResample = false
         samplingWorker?.cancel(); samplingWorker = nil
+        followUp?.cancel(); followUp = nil
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
         if !latest.isEmpty { latest = []; onChanged([]) }
+    }
+    /// 切换通知偶尔比桌面类型早几毫秒到，补看两次，不等下一轮定时。
+    private func resampleSoon() {
+        followUp?.cancel()
+        followUp = Task { @MainActor [weak self] in
+            for delay in [40, 120] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                self?.sample()
+            }
+        }
     }
     private func sample() {
         guard timer != nil else { return }
@@ -51,7 +102,13 @@ final class FullscreenTracker {
         let revision = generation
         let screens = Self.displayGeometry()
         // WindowServer 查询可能等待跨进程回复，不能占用悬停/拖动共用的主线程。
-        let worker = Task.detached(priority: .utility) { FullscreenWindowReader.sample(displays: screens) }
+        let separateSpaces = NSScreen.screensHaveSeparateSpaces
+        let worker = Task.detached(priority: .userInitiated) { () -> FullscreenWindowSample? in
+            if separateSpaces, let displays = FullscreenSpaceReader.fullscreenDisplays(screens.map(\.id)) {
+                return FullscreenWindowSample(confirmedDisplayIDs: displays)
+            }
+            return FullscreenWindowReader.sample(displays: screens)
+        }
         samplingWorker = worker
         sampling = Task { @MainActor [weak self] in
             let result = await worker.value

@@ -195,3 +195,94 @@ private func application(_ name: String) -> AppReference {
     #expect(restored)
     #expect(layout.groups.first?.apps == [moved, other])
 }
+
+private func queueFixture() -> (ShelfConfiguration, ShelfModule) {
+    var configuration = ShelfConfiguration()
+    configuration.items = ["Finder", "A", "B", "C"].map { .app(application($0)) }
+    var widget = ShelfModule(kind: ShelfModule.systemStatus, span: 2)
+    widget.after = ShelfItem.app(application("B")).id
+    configuration.modules = [widget, ShelfModule(kind: ShelfModule.shortcuts, span: 2)]
+    return (configuration, widget)
+}
+
+@Test func `拖动 App 越过小组件时小组件留在原处`() {
+    var (configuration, widget) = queueFixture()
+    let id = { (name: String) in ShelfItem.app(application(name)).id }
+    let shown = [id("Finder"), id("A"), id("B"), widget.id, id("C")]
+    // 把 B 拖到 C 后面：队列 Finder A W C B。
+    var sequence = configuration.leftSequence(shown: shown).filter { $0 != id("B") }
+    sequence.append(id("B"))
+    configuration.applyLeftSequence(sequence)
+    #expect(configuration.items.map(\.id) == [id("Finder"), id("A"), id("C"), id("B")])
+    #expect(configuration.modules?.first { $0.id == widget.id }?.after == id("A"))
+    #expect(configuration.modules?.last?.after == nil)
+}
+
+@Test func `小组件可插到左侧队列任意位置也可回到右侧`() {
+    var (configuration, widget) = queueFixture()
+    let id = { (name: String) in ShelfItem.app(application(name)).id }
+    let shortcuts = configuration.modules![1]
+    let shown = [id("Finder"), id("A"), id("B"), widget.id, id("C")]
+    var sequence = configuration.leftSequence(shown: shown)
+    sequence.insert(shortcuts.id, at: 1)
+    configuration.applyLeftSequence(sequence)
+    #expect(configuration.modules?.map(\.id) == [shortcuts.id, widget.id])
+    #expect(configuration.modules?.first?.after == id("Finder"))
+    // 系统状态拖回右侧：不在队列里即排到右侧。
+    configuration.applyLeftSequence(configuration.leftSequence(shown: [id("Finder"), shortcuts.id, id("A"), id("B"), id("C")]).filter { $0 != widget.id })
+    #expect(configuration.modules?.first { $0.id == widget.id }?.after == nil)
+    #expect(configuration.modules?.first { $0.id == shortcuts.id }?.after == id("Finder"))
+}
+
+@Test func `前面的 App 移走或并成分组时小组件留在原处`() {
+    let (previous, widget) = queueFixture()
+    let id = { (name: String) in ShelfItem.app(application(name)).id }
+    // 移出 B：跟到 A 后面。
+    var removed = previous
+    removed.items.removeAll { $0.id == id("B") }
+    removed.keepModulesInPlace(previous: previous)
+    #expect(removed.modules?.first { $0.id == widget.id }?.after == id("A"))
+    // B 原位换成分组（C 并进 B）：跟着这个分组。
+    var merged = previous
+    let group = ShelfItem.group(UUID())
+    merged.items = [.app(application("Finder")), .app(application("A")), group]
+    merged.keepModulesInPlace(previous: previous)
+    #expect(merged.modules?.first { $0.id == widget.id }?.after == group.id)
+}
+
+@Test func `小组件可停在运行中的 App 之间且拖动或增删固定项时不动`() {
+    var (configuration, widget) = queueFixture()
+    let id = { (name: String) in ShelfItem.app(application(name)).id }
+    // 栏上：Finder A B C | R1 R2（R1、R2 运行中、没固定）。把系统状态拖到 R1 和 R2 之间。
+    let shown = [id("Finder"), id("A"), id("B"), widget.id, id("C"), id("R1"), id("R2")]
+    var sequence = configuration.leftSequence(shown: shown).filter { $0 != widget.id }
+    sequence.insert(widget.id, at: sequence.firstIndex(of: id("R2"))!)
+    configuration.applyLeftSequence(sequence)
+    #expect(configuration.modules?.first { $0.id == widget.id }?.after == id("R1"))
+    #expect(configuration.items.map(\.id) == [id("Finder"), id("A"), id("B"), id("C")])
+    // 再把 A 拖到 C 后面：小组件仍在 R1 后面。
+    let after = [id("Finder"), id("A"), id("B"), id("C"), id("R1"), widget.id, id("R2")]
+    var reordered = configuration.leftSequence(shown: after).filter { $0 != id("A") }
+    reordered.insert(id("A"), at: reordered.firstIndex(of: id("C"))! + 1)
+    configuration.applyLeftSequence(reordered)
+    #expect(configuration.items.map(\.id) == [id("Finder"), id("B"), id("C"), id("A")])
+    #expect(configuration.modules?.first { $0.id == widget.id }?.after == id("R1"))
+    // 移出固定项 B：跟着运行中 App 的小组件不受影响。
+    let previous = configuration
+    configuration.items.removeAll { $0.id == id("B") }
+    configuration.keepModulesInPlace(previous: previous)
+    #expect(configuration.modules?.first { $0.id == widget.id }?.after == id("R1"))
+}
+
+@Test func `没显示在栏上的小组件排序后保留原位置，拖到右侧的才清掉`() {
+    func id(_ name: String) -> String { ShelfItem.app(AppReference(path: "/Applications/\(name).app", name: name, bundleIdentifier: name)).id }
+    var configuration = ShelfConfiguration()
+    configuration.items = ["Finder", "A", "B"].map { .app(AppReference(path: "/Applications/\($0).app", name: $0, bundleIdentifier: $0)) }
+    var disks = ShelfModule(kind: ShelfModule.disks, span: 2); disks.after = id("A")
+    var status = ShelfModule(kind: ShelfModule.systemStatus, span: 1); status.after = id("A")
+    configuration.modules = [disks, status]
+    configuration.applyLeftSequence([id("Finder"), id("B"), id("A")], hidden: [disks.id])
+    #expect(configuration.modules?.first { $0.id == disks.id }?.after == id("A"))
+    #expect(configuration.modules?.first { $0.id == status.id }?.after == nil)
+    #expect(configuration.items.map(\.id) == [id("Finder"), id("B"), id("A")])
+}

@@ -47,10 +47,10 @@ struct DockReservedArea: Equatable, Sendable {
 final class DockDisplayCoordinator {
     var onGeometryChanged: (() -> Void)?
     var onPresentationChanged: (() -> Void)?
-    var onMenuState: ((Bool) -> Void)?
-    var isAnyBarPresented: Bool { bars.values.contains(where: \.isPresented) }
+    /// 拖分隔线调大小：开始时，以及松手后的新尺寸。
+    var onResizeBegan: (() -> Void)?
+    var onResizeEnded: ((CGFloat) -> Void)?
     var isAnyBarHovered: Bool { bars.values.contains(where: \.isHovering) }
-    var isAnyBarNear: Bool { bars.values.contains(where: \.isNear) }
     private let onOpen: (String, CGPoint) -> Void
     private let onMerge: (String, String) -> Void
     private let onReorder: (String, Int) -> Void
@@ -71,9 +71,12 @@ final class DockDisplayCoordinator {
     private var mode = DockDisplayMode.followPointer
     private var requestedUUID: String?
     private var fullscreenDisplays = Set<UInt32>()
+    private var missionControlActive = false
+    private(set) var isSuspended = false
     private var enabled = false
     private var isReconcilingDisplays = false
     private var lastReservedAreas: [DockReservedArea] = []
+    private var lastRestingAreas: [DockReservedArea] = []
     private var lastActiveDisplayUUID: String?
     private static let followingKey = "follow-pointer"
 
@@ -95,8 +98,14 @@ final class DockDisplayCoordinator {
     }
 
     var activeDisplayUUID: String? { activeBar?.displayUUID }
+    /// 用户指定的屏暂时不在（刚唤醒、拔掉了），应用栏临时放在别的屏。
+    var isOnFallbackDisplay: Bool { mode == .specific && requestedUUID != nil && activeDisplayUUID != requestedUUID }
     var visibleDockAreas: [DockReservedArea] {
         bars.values.compactMap(\.reservedArea).sorted { $0.displayUUID < $1.displayUUID }
+    }
+    /// 平时的占位，不计全屏时的临时隐藏。
+    var restingDockAreas: [DockReservedArea] {
+        bars.values.compactMap(\.restingArea).sorted { $0.displayUUID < $1.displayUUID }
     }
     var frameTimingSummaries: [String: Any] { bars.mapValues { $0.frameTimingSummary } }
     var itemFramesForDiagnostics: [[String: Any]] { orderedBars.flatMap { $0.itemFramesForDiagnostics } }
@@ -136,6 +145,13 @@ final class DockDisplayCoordinator {
         reconcileDisplays()
     }
 
+    /// 小组件内容更新：每块屏幕上的应用栏原地换图。
+    func updateRuntime(_ updates: [DockDisplayItem]) {
+        let map = Dictionary(updates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        items = items.map { map[$0.id] ?? $0 }
+        for bar in bars.values { bar.updateRuntime(updates) }
+    }
+
     /// 默认使用最近发生点击、右键、拖放或键盘操作的应用栏，防止展开面板跳到另一屏。
     func anchorRect(for id: String, nearAppKitPoint point: CGPoint? = nil) -> CGRect? {
         if let point, let match = nearestBar(to: point), let rect = match.anchorRect(for: id) { return rect }
@@ -148,11 +164,37 @@ final class DockDisplayCoordinator {
         (nearestBar(to: point) ?? activeBar)?.previewAnchor(for: id)
     }
 
-    func anchorRects(for id: String) -> [CGRect] { orderedBars.compactMap { $0.anchorRect(for: id) } }
+    /// 面板从哪条应用栏的哪个图标上长出来，选栏的规则与 anchorRect 相同。
+    func growthSite(for id: String) -> DockGrowthSite? {
+        if let owner = anchorOwners[id], let bar = bars[owner], bar.anchorRect(for: id) != nil { return bar.growthSite(for: id) }
+        return ([activeBar].compactMap { $0 } + orderedBars).first { $0.anchorRect(for: id) != nil }?.growthSite(for: id)
+    }
+
+    /// 拖着文件的指针在哪条应用栏附近、这条栏此刻的样子。
+    func dropZoneSpot(for id: String, at point: CGPoint) -> DockDropZoneSpot? { nearestBar(to: point)?.dropZoneSpot(for: id, at: point) }
+    /// 提示从用户正在用的那块屏（指针所在）的应用栏上长出来。
+    func noticeSpot(for id: String) -> DockNoticeSpot { nearestBar(to: NSEvent.mouseLocation)?.noticeSpot(for: id) ?? .blocked }
+    func claimNotice(for id: String) { claimDropZone(for: id, at: NSEvent.mouseLocation) }
+    /// 投放区要在这条应用栏上弹出：之后的保持显示、收起都算在它头上。
+    func claimDropZone(for id: String, at point: CGPoint) {
+        guard let bar = nearestBar(to: point), let key = bars.first(where: { $0.value === bar })?.key else { return }
+        recordInteraction(key: key, anchorID: id)
+    }
+
     /// 当前应用栏上未放大时的位置。
     func restingRect(for id: String) -> CGRect? { activeBar?.restingRect(for: id) }
     /// 链接、管理窗口等不经应用栏单击的展开，也像单击一样锁定静止布局，面板对准静止的图标。
     func retainGroupAnchor(_ id: String) { (anchorOwners[id].flatMap { bars[$0] } ?? activeBar)?.retainGroupAnchor(id) }
+    func containsScreenPoint(_ point: CGPoint) -> Bool { bars.values.contains { $0.containsScreenPoint(point) } }
+    func anticipateMinimization(nearAppKitPoint point: CGPoint?) {
+        let target = point.flatMap { nearestBar(to: $0) } ?? activeBar ?? orderedBars.first
+        target?.anticipateMinimization()
+    }
+
+    func setMissionControlActive(_ active: Bool) {
+        missionControlActive = active
+        for bar in bars.values { bar.setMissionControlActive(active) }
+    }
 
     func setInteractionHold(_ reason: String, active: Bool) {
         if active {
@@ -165,6 +207,13 @@ final class DockDisplayCoordinator {
         }
     }
 
+
+    var isInteracting: Bool { bars.values.contains(where: \.isInteracting) }
+    /// 系统 Dock 露出来挪屏时整条让开，挪完再滑出来；之后新建的应用栏也照此处理。
+    func setSuspended(_ suspended: Bool) {
+        isSuspended = suspended
+        for bar in bars.values { bar.setSuspended(suspended) }
+    }
 
     func setFullscreenDisplays(_ displays: Set<UInt32>) {
         fullscreenDisplays = displays
@@ -221,7 +270,9 @@ final class DockDisplayCoordinator {
             else { bar = makeBar(key: key); bars[key] = bar }
             bar.setDisplay(uuid: mode == .followPointer ? nil : key)
             bar.setFullscreenDisplays(fullscreenDisplays)
+            bar.setSuspended(isSuspended)
             bar.show(items: items, position: position, autoHide: autoHide, appearance: appearance)
+            bar.setMissionControlActive(missionControlActive)
         }
         if activeKey.flatMap({ bars[$0] }) == nil { activeKey = keys.first }
         let itemIDs = Set(items.map(\.id))
@@ -242,7 +293,8 @@ final class DockDisplayCoordinator {
             onFocus: { [weak self] focused in if focused { self?.recordInteraction(key: key) }; self?.onFocus(focused) })
         bar.onGeometryChanged = { [weak self] in self?.geometryChanged() }
         bar.onPresentationChanged = { [weak self] _ in self?.onPresentationChanged?() }
-        bar.onMenuState = { [weak self] open in self?.onMenuState?(open) }
+        bar.onResizeBegan = { [weak self] in self?.recordInteraction(key: key); self?.onResizeBegan?() }
+        bar.onResizeEnded = { [weak self] size in self?.onResizeEnded?(size) }
         return bar
     }
 
@@ -257,10 +309,12 @@ final class DockDisplayCoordinator {
     private func geometryChanged() {
         guard !isReconcilingDisplays else { return }
         let areas = visibleDockAreas
+        let resting = restingDockAreas
         let activeDisplay = activeDisplayUUID
-        guard lastReservedAreas != areas || lastActiveDisplayUUID != activeDisplay else { return }
+        guard lastReservedAreas != areas || lastRestingAreas != resting || lastActiveDisplayUUID != activeDisplay else { return }
         // 先提交去重状态，再通知外部；回调同步刷新应用栏时不会重复进入同一变更。
         lastReservedAreas = areas
+        lastRestingAreas = resting
         lastActiveDisplayUUID = activeDisplay
         onGeometryChanged?()
     }

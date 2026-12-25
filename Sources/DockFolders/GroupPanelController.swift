@@ -24,12 +24,15 @@ final class GroupPanelController {
     private var visibilityHeld = false
     private var presentedAt: TimeInterval = 0
     private var pendingExternalDismissal = false
+    /// 在成员菜单里退出或隐藏了正在用的 App：系统随后换上另一个 App，不是用户要离开，这一次不收起。
+    private var steppedAside: (pid: pid_t, until: TimeInterval)?
     private(set) var lastDismissalReason = ""
     /// 与应用栏共用“启动时跳动”设置。
     var animatesLaunch = true { didSet { content?.animatesLaunch = animatesLaunch } }
     var currentGroupID: UUID? { isOpen ? content?.group.id : nil }
     /// 展开时面板的屏幕位置；应用栏拖动时据此判断是否拖进了分组。
     var presentedFrame: CGRect? { isOpen ? panel?.frame : nil }
+    private var site: DockGrowthSite?
     /// 窗口预览出现时收起成员名称提示。
     func hideMemberNameHint() { content?.hideNameHint() }
     /// 拖动关键步骤的耗时记录（写入活动日志），用于核对拖出分组的首帧卡顿。
@@ -70,6 +73,7 @@ final class GroupPanelController {
                     content?.refreshRuntime()
                     if isOpen, occurredAt >= presentedAt, regular, let activatedPID,
                        activatedPID != ProcessInfo.processInfo.processIdentifier {
+                        if let aside = steppedAside, activatedPID != aside.pid, occurredAt < aside.until { steppedAside = nil; return }
                         pendingExternalDismissal = true
                         dismissAfterExternalActivationIfReady()
                     }
@@ -83,19 +87,23 @@ final class GroupPanelController {
         show(group: group, anchor: CGRect(x: point.x - 18, y: height - point.y - 18, width: 36, height: 36), position: position)
     }
 
-    func show(group: AppGroup, anchor: CGRect, position: DockPosition = .bottom) {
+    /// site 是应用栏上长出面板的位置；没有（原生 Dock 入口等）就单独弹出。
+    func show(group: AppGroup, anchor: CGRect, position: DockPosition = .bottom, site: DockGrowthSite? = nil) {
         if currentGroupID == group.id { hide(restoreFocus: true); return }
         // 先提交旧组的编辑，再切换模型，避免字段编辑器把旧名称写进新组。
         if content?.group.id != group.id { panel?.makeFirstResponder(nil) }
         generation += 1
         self.anchor = anchor
         self.position = position
+        self.site = site
         if !visibilityHeld { previousApplication = NSWorkspace.shared.frontmostApplication }
         if panel == nil { makePanel(group: group) }
         guard let panel, let content else { return }
         isOpen = true
         presentedAt = ProcessInfo.processInfo.systemUptime
         pendingExternalDismissal = false
+        steppedAside = nil
+        content.resetMemberMenu()
         content.setGroup(group)
         content.setBadges(badges)
         panel.title = "DockApex · 分组：\(group.name)"
@@ -121,6 +129,7 @@ final class GroupPanelController {
     }
 
     func updateBadges(_ badges: [String: String]) { self.badges = badges; content?.setBadges(badges) }
+    /// 里面的 AI 做完了、还没切过去看的成员。
 
     func updateAnchor(_ anchor: CGRect) {
         guard currentGroupID != nil, self.anchor != anchor else { return }
@@ -136,10 +145,14 @@ final class GroupPanelController {
         pendingAnchor = nil
         pendingExternalDismissal = false
         lastDismissalReason = reason
+        content?.abandonMemberMenu()
         content?.cancelLocalDrag(animated: false)
+        _ = content?.takeIncomingGap()
         content?.stopPresentationMotion()
         content?.stopLaunchBounce()
         content?.hideNameHint()
+        content?.clearHover()
+        WindowPreviewController.shared.groupClosed()
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         localMonitor = nil
@@ -167,7 +180,7 @@ final class GroupPanelController {
     private func makePanel(group: AppGroup) {
         let panel = GroupPopoverPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
-        // 分组面板必须高于应用栏（22）和补底/标签遮盖（21），否则面板底部的成员名称会被盖住。
+        // 面板必须高于应用栏，避免底部的成员名称被遮挡。
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 3)
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -187,12 +200,29 @@ final class GroupPanelController {
         }
         content.onClose = { [weak self] restore in self?.hide(restoreFocus: restore) }
         content.onInteractionFinished = { [weak self] in self?.dismissAfterExternalActivationIfReady() }
+        content.menuRoom = { [weak self] in self?.isOpen == true ? self?.presentation?.maximumHeight : nil }
+        content.onMemberMenuResize = { [weak self] in self?.layoutPanel() }
+        content.onStepAside = { [weak self] app in
+            self?.steppedAside = (app.processIdentifier, ProcessInfo.processInfo.systemUptime + 5)
+        }
         content.animatesLaunch = animatesLaunch
-        let surface = PopupSurfaceView(content: content, radius: 24)
+        let surface = PopupSurfaceView(content: content, radius: DockGlassBackdropView.isPreferred ? DockGlassGrownShape.topRadius : 24, dockGlass: true)
         panel.contentView = surface
+        content.previewAnchor = { [weak self] icon in
+            guard let self, self.isOpen, let frame = self.panel?.frame else { return nil }
+            // 预览接在整个面板外侧，不盖住其他成员：长出的面板往上再长一截，单独弹出的放在面板旁边。
+            let rect = self.position == .bottom ? CGRect(x: icon.minX, y: frame.minY, width: icon.width, height: frame.height)
+                : CGRect(x: frame.minX, y: icon.minY, width: frame.width, height: icon.height)
+            let site = self.presentation?.isGrown == true ? self.site.map { DockGrowthSite(surface: $0.surface, id: $0.id, rides: true) } : nil
+            return .init(rect: rect, position: self.position, site: site)
+        }
         self.content = content
         self.panel = panel
-        presentation = PopupPresentation(panel: panel, surface: surface, kind: "group")
+        let presentation = PopupPresentation(panel: panel, surface: surface)
+        presentation.showsArrow = !surface.usesDockGlass
+        presentation.onGrowthFrame = { [weak content] delta, reduceMotion in content?.advanceMemberMenu(delta: delta, reduceMotion: reduceMotion) ?? false }
+        presentation.onEvicted = { [weak self] in self?.hide(reason: "bar-growth", animated: false) }
+        self.presentation = presentation
     }
 
     private func dismissAfterExternalActivationIfReady() {
@@ -215,9 +245,12 @@ final class GroupPanelController {
         // 一行固定三格，成员多了往下加行；成员少于三个时也保持三格宽。
         let columns = 3
         let cell = GroupGridDragGeometry.cell
-        let width = CGFloat(columns) * cell.width + GroupGridView.inset * 2
+        let grid = CGFloat(columns) * cell.width + GroupGridView.inset * 2
         let rows = max(1, Int(ceil(Double(count) / Double(columns))))
-        let height = min(CGFloat(rows) * cell.height + GroupGridView.inset * 2, max(200, visible.height - 32))
+        let width = grid
+        let plain = min(CGFloat(rows) * cell.height + GroupGridView.inset * 2, max(200, visible.height - 32), presentation?.maximumHeight ?? .infinity)
+        // 开着成员菜单时再加上撑开的高度。
+        let height = content.menus.panelHeight(base: plain, limit: presentation?.maximumHeight ?? plain)
         let desired: CGPoint
         switch position {
         case .bottom: desired = CGPoint(x: anchor.midX - width / 2, y: anchor.maxY + 12)
@@ -227,6 +260,8 @@ final class GroupPanelController {
         let rect = CGRect(x: min(max(desired.x, visible.minX + 12), visible.maxX - width - 12),
                           y: min(max(desired.y, visible.minY + 12), visible.maxY - height - 12), width: width, height: height)
         content.configure(columns: columns)
+        presentation?.site = site
+        presentation?.ridesTopOnResize = content.menus.isEmpty
         if resizeAnimated { presentation?.resizeVisible(to: rect, anchor: anchor, position: position) }
         else { presentation?.setLayout(frame: rect, anchor: anchor, position: position) }
         if scrollToTop { content.scrollToFirstRow() }
@@ -250,10 +285,14 @@ final class GroupPanelController {
                 if event.window === self.panel { self.presentation?.finishOpeningForInteraction() }
                 if event.type == .keyDown, DockMenuPopover.shared.isShown { return false }
                 if event.type == .keyDown, event.keyCode == 53 {
+                    if self.content?.closeMemberMenu() == true { return true }
                     if self.content?.isDragging == true { self.content?.cancelLocalDrag(); return true }
                     self.hide(restoreFocus: true); return true
                 }
                 if event.type != .keyDown, event.window !== self.panel {
+                    // 成员菜单引出的确认框：点它不算点外面。
+                    if NSApp.modalWindow != nil { return false }
+                    if self.content?.closeMemberMenu() == true { return false }
                     if self.content?.isPresentingMenu == true || self.content?.isDragging == true { return false }
                     // 点窗口预览（弹出框挂在面板上）不算点外面，否则面板先收起、预览随之消失，点不中缩略图。
                     if WindowPreviewController.shared.owns(event.window) { return false }
@@ -271,12 +310,14 @@ final class GroupPanelController {
             Task { @MainActor [weak self] in
                 guard let self, self.generation == token, timestamp == 0 || timestamp >= openedAt,
                       self.content?.isDragging != true, self.content?.isPresentingMenu != true else { return }
-                // 原生分组入口的再次点击由启动 URL 切换开关，不能在按下时先关、松手后又重开。
+                // 点在分组图标上由应用栏切换开关，不能在按下时先关、松手后又重开。
                 if isPrimaryClick, let location {
                     let top = NSScreen.screens.first?.frame.maxY ?? 0
                     let point = CGPoint(x: location.x, y: top - location.y)
                     if self.anchor.insetBy(dx: -4, dy: -4).contains(point) { return }
                 }
+                // 点外面先从菜单回到分组；点到别的 App 时，它激活后照常收起。
+                if self.content?.closeMemberMenu() == true { return }
                 self.hide(reason: "global-outside")
             }
         }
@@ -292,12 +333,13 @@ private final class GroupPopoverPanel: NSPanel {
 @MainActor
 private final class GroupGridView: NSView {
     /// 面板四周留白；只有图标网格，没有标题行。
-    static let inset: CGFloat = 12
+    static let inset: CGFloat = 6
     private(set) var group: AppGroup
     var onChanged: ((AppGroup) -> Void)?
     var onClose: ((Bool) -> Void)?
     var onDragFinished: (() -> Void)?
     var onInteractionFinished: (() -> Void)?
+    var previewAnchor: ((CGRect) -> WindowPreviewController.Anchor?)?
     var isPresentingMenu = false
     private let scroll = NSScrollView()
     private let nameHint = GroupNameHint()
@@ -325,6 +367,16 @@ private final class GroupGridView: NSView {
     private var incomingGap: Int?
     /// 成员拖出面板：交给应用栏预览，面板里保留它的空位。
     private var outsidePanel = false
+    /// 成员的右键菜单，从那一行图标上方撑开。
+    let menus = PanelRowMenus()
+    /// 菜单各在第几行上方；成员被移出分组后，合拢时仍在原来那一行。
+    private var menuRows: [String: Int] = [:]
+    /// 菜单撑开前图标网格滚到哪里（离底边多远）。
+    private var restingScroll: CGFloat = 0
+    /// 长在玻璃上时最高能有多高；nil 表示长不出菜单。
+    var menuRoom: (() -> CGFloat?)?
+    var onMemberMenuResize: (() -> Void)?
+    var onStepAside: ((NSRunningApplication) -> Void)?
     private var ghostPanel: NSPanel?
     private var ghostView: GroupLocalDragGhost?
     var isDragging: Bool { dragSource != nil }
@@ -346,6 +398,7 @@ private final class GroupGridView: NSView {
         scroll.documentView = grid
         addSubview(scroll)
         registerForDraggedTypes([.fileURL])
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
         rebuild()
     }
     required init?(coder: NSCoder) { nil }
@@ -373,6 +426,7 @@ private final class GroupGridView: NSView {
         self.group = group
         setAccessibilityLabel(group.name)
         rebuild()
+        if let open = menus.active, !group.apps.contains(where: { $0.path == open.key }) { closeMemberMenu() }
     }
     func refreshRuntime() {
         let snapshots = DockIconProvider.shared.runtimeAppearance(for: group.apps)
@@ -411,16 +465,12 @@ private final class GroupGridView: NSView {
         }
         refreshRuntime()
         selected = min(selected, max(0, tiles.count - 1))
-        setAccessibilityChildren(tiles)
+        updateAccessibility()
         needsLayout = true
     }
     override func layout() {
         super.layout()
-        let inset = Self.inset
-        scroll.frame = CGRect(x: inset, y: inset, width: max(0, bounds.width - inset * 2), height: max(0, bounds.height - inset * 2))
-        let rows = max(1, (tiles.count + incomingCount + columns - 1) / columns)
-        grid.frame = CGRect(x: 0, y: 0, width: scroll.contentSize.width,
-                            height: max(scroll.contentSize.height, CGFloat(rows) * GroupGridDragGeometry.cell.height))
+        layoutGrid()
         updateTargetFrames()
         // 让位动画进行中（例如面板正在加行）只更新目标，继续平滑过去，不直接跳到位。
         if isDragging || animateNextLayout || motionDisplayLink != nil {
@@ -428,6 +478,22 @@ private final class GroupGridView: NSView {
             startMotion()
         } else { for tile in tiles { if let frame = targetFrames[tile.app.path] { tile.frame = frame } } }
         updateKeyboardHighlights()
+        placeMemberMenus()
+    }
+
+    /// 图标网格的滚动区与文档。菜单撑开时文档高出一截，各图标由 placeMemberMenus 往上让。
+    private func layoutGrid() {
+        let inset = Self.inset, height = menus.isEmpty ? bounds.height : menus.height
+        let frame = CGRect(x: inset, y: bounds.height - height + inset, width: max(0, bounds.width - inset * 2), height: max(0, height - inset * 2))
+        if scroll.frame != frame { scroll.frame = frame }
+        let document = CGRect(x: 0, y: 0, width: scroll.contentSize.width, height: gridHeight + menus.gap)
+        if grid.frame != document { grid.frame = document }
+    }
+    /// 不算撑开的部分，文档有多高。
+    private var gridHeight: CGFloat {
+        let rows = max(1, (tiles.count + incomingCount + columns - 1) / columns)
+        let viewport = (menus.isEmpty ? bounds.height : menus.baseHeight) - Self.inset * 2
+        return max(viewport, CGFloat(rows) * GroupGridDragGeometry.cell.height)
     }
     private func updateKeyboardHighlights() {
         for (index, tile) in tiles.enumerated() {
@@ -438,25 +504,25 @@ private final class GroupGridView: NSView {
     }
 
     func tileHovered(_ tile: GroupTileView, inside: Bool) {
+        guard !isShowingMemberMenu else { return }
         if inside, !isDragging { showNameHint(for: tile) } else { nameHint.hide(for: tile) }
-        // 运行中的成员停 0.3 秒弹窗口预览，箭头对准成员图标。
+        // 运行中的成员停 0.3 秒弹窗口预览。
         guard inside, !isDragging, ShelfAppActions.running(tile.app) != nil else {
             WindowPreviewController.shared.hover(nil, source: .group) { nil }
             return
         }
-        // 与成员的右键菜单同一个定位：格子里的图标、向上弹出。
-        WindowPreviewController.shared.hover(tile.app, source: .group) { [weak tile] in
-            guard let tile else { return nil }
-            let icon = tile.iconRect
-            return .init(view: tile, rect: CGRect(x: icon.minX, y: icon.minY, width: icon.width, height: icon.height + 3), edge: .maxY)
+        WindowPreviewController.shared.hover(tile.app, source: .group) { [weak self, weak tile] in
+            guard let self, let tile, let window = tile.window, window.isVisible else { return nil }
+            return self.previewAnchor?(window.convertToScreen(tile.convert(tile.iconRect, to: nil)))
         }
     }
 
     func hideNameHint() { nameHint.hide() }
+    func clearHover() { for tile in tiles { tile.clearHover() } }
 
     private func showNameHint(for tile: GroupTileView) {
-        guard !WindowPreviewController.shared.isShown, let window = tile.window, window.isVisible else { return }
-        nameHint.show(tile.app.name, above: window.convertToScreen(tile.convert(tile.iconRect, to: nil)), for: tile)
+        guard !WindowPreviewController.shared.isShown, !isShowingMemberMenu, let window = tile.window, window.isVisible else { return }
+        nameHint.show(ShelfAppActions.displayName(tile.app), above: window.convertToScreen(tile.convert(tile.iconRect, to: nil)), for: tile)
     }
 
     func tilePressed(_ tile: GroupTileView) {
@@ -473,7 +539,7 @@ private final class GroupGridView: NSView {
         stopLaunchBounce()
         let started = ProcessInfo.processInfo.systemUptime
         defer { Self.logSlow("组内开始拖动", since: started) }
-        nameHint.hide()
+        nameHint.hide(); clearHover()
         guard !isDragging, let window, group.apps.contains(where: { $0.path == tile.app.path }) else { return }
         dragSource = tile.app.path
         dragOriginalIDs = group.apps.map(\.path)
@@ -629,9 +695,10 @@ private final class GroupGridView: NSView {
         let ids = group.apps.map(\.path)
         var order = DockMotionLayout.projectedOrder(ids, draggedID: dragSource, insertionGap: dragSource == nil ? nil : dragGap)
         if dragSource == nil, let incomingGap { order.insert(nil, at: min(incomingGap, order.count)) }
-        targetFrames = GroupGridDragGeometry.frames(order: order, columns: columns, documentHeight: grid.bounds.height)
+        targetFrames = GroupGridDragGeometry.frames(order: order, columns: columns, documentHeight: gridHeight)
+        for tile in tiles { targetFrames[tile.app.path]?.origin.y += tile.menuShift }
         if let index = order.firstIndex(where: { $0 == nil }) {
-            grid.placeholder = GroupGridDragGeometry.tileFrame(index: index, columns: columns, documentHeight: grid.bounds.height)
+            grid.placeholder = GroupGridDragGeometry.tileFrame(index: index, columns: columns, documentHeight: gridHeight)
         } else { grid.placeholder = nil }
     }
 
@@ -733,6 +800,11 @@ private final class GroupGridView: NSView {
     override func resignFirstResponder() -> Bool { for tile in tiles { tile.keyboardSelected = false }; nameHint.hide(); return true }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53, dragSource != nil { cancelLocalDrag(); return }
+        if let menu = menus.active {
+            let command = !event.modifierFlags.intersection([.command, .control]).isEmpty
+            if menu.grown.handleKey(code: Int64(event.keyCode), command: command) != .handled { closeMemberMenu() }
+            return
+        }
         guard !tiles.isEmpty else { return }
         keyboardNavigationActive = true
         switch event.keyCode {
@@ -752,7 +824,7 @@ private final class GroupGridView: NSView {
             typedAt = now
             if let chars = event.charactersIgnoringModifiers, chars.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
                 typed += chars
-                if let index = tiles.firstIndex(where: { $0.app.name.localizedLowercase.hasPrefix(typed.localizedLowercase) }) { selected = index }
+                if let index = tiles.firstIndex(where: { $0.app.name.localizedLowercase.hasPrefix(typed.localizedLowercase) || ShelfAppActions.displayName($0.app).localizedLowercase.hasPrefix(typed.localizedLowercase) }) { selected = index }
             } else { super.keyDown(with: event) }
         }
         updateKeyboardHighlights()
@@ -760,8 +832,10 @@ private final class GroupGridView: NSView {
     }
     private func popMenu(for tile: GroupTileView) { presentMenu(menu(for: tile.app), from: tile, keyboard: true) }
 
-    /// 与应用栏一致用系统弹出框，箭头指向格子里的图标；关闭前分组面板不因点到菜单而收起。
+    /// 分组长在应用栏玻璃上时，菜单从这个图标的上方撑开；单独弹出的（左右应用栏等）和放不下时用带箭头的系统菜单，
+    /// 关闭前分组面板不因点到菜单而收起。
     func presentMenu(_ menu: NSMenu, from tile: GroupTileView, keyboard: Bool) {
+        if openMemberMenu(menu, for: tile, keyboard: keyboard) { return }
         isPresentingMenu = true
         let icon = tile.iconRect
         DockMenuPopover.shared.show(menu, from: tile, rect: CGRect(x: icon.minX, y: icon.minY, width: icon.width, height: icon.height + 3),
@@ -770,11 +844,175 @@ private final class GroupGridView: NSView {
             self?.onInteractionFinished?()
         }
     }
+
+    // MARK: 从图标上方撑开的成员菜单
+
+    var isShowingMemberMenu: Bool { menus.active != nil }
+
+    private func openMemberMenu(_ menu: NSMenu, for tile: GroupTileView, keyboard: Bool) -> Bool {
+        guard !isDragging, menu.numberOfItems > 0, let room = menuRoom?(), let index = tiles.firstIndex(where: { $0 === tile }) else { return false }
+        // 再次右键同一个图标收起菜单；换一个图标时旧的合拢、新的撑开。
+        if menus.active?.key == tile.app.path { closeMemberMenu(); return true }
+        let probe = DockGrownMenu(id: "", menu: menu, width: bounds.width)
+        guard probe.size.height + GroupGridDragGeometry.cell.height + 40 <= room else { return false }
+        closeMemberMenu(resizes: false)
+        stopLaunchBounce()
+        WindowPreviewController.shared.groupClosed()
+        nameHint.hide(); clearHover()
+        selected = index
+        keyboardNavigationActive = keyboard
+        if menus.isEmpty { restingScroll = scroll.contentView.bounds.minY }
+        // 同一个图标的菜单正在合拢时又点开：去掉旧的，从头撑开。
+        if let old = menus.openings.first(where: { $0.key == tile.app.path }) { menus.drop(old) }
+        menuRows[tile.app.path] = index / columns
+        let opening = menus.open(key: tile.app.path, menu: menu, width: bounds.width)
+        grid.addSubview(opening.grown.clip)
+        grid.isScrollLocked = true
+        opening.grown.onActivate = { [weak self, weak opening] item in
+            guard let self, let opening, self.menus.active === opening else { return }
+            self.perform(item, on: opening)
+        }
+        opening.grown.onHighlight = { [weak self] _ in self?.updateMenuTiles() }
+        (menu as? ShelfApplicationMenu)?.onItemsChanged = { [weak self, weak opening] in
+            guard let self, let opening, self.menus.active === opening else { return }
+            self.reloadMemberMenu()
+        }
+        menu.delegate?.menuWillOpen?(menu)
+        if keyboard { opening.grown.highlightFirst() }
+        updateMenuTiles(); updateKeyboardHighlights(); updateAccessibility()
+        onMemberMenuResize?()
+        return true
+    }
+
+    private func reloadMemberMenu(option: Bool = NSEvent.modifierFlags.contains(.option)) {
+        if menus.reload(option: option) { onMemberMenuResize?() }
+        updateAccessibility()
+    }
+
+    /// 先合拢再执行；要去看窗口的项会接着收起整个分组。
+    private func perform(_ item: NSMenuItem, on opening: PanelRowMenus.Opening) {
+        if (item as? ShelfMenuItem)?.stepsAside == true, let app = tiles.first(where: { $0.app.path == opening.key })?.app,
+           let target = ShelfAppActions.running(app), target.isActive { onStepAside?(target) }
+        closeMemberMenu()
+        DockGrownMenu.perform(item)
+    }
+
+    /// 合拢成员菜单；没有开着的菜单时返回 false。
+    @discardableResult
+    func closeMemberMenu(resizes: Bool = true) -> Bool {
+        guard let opening = menus.active else { return false }
+        finishMemberMenuSession(opening)
+        menus.close()
+        updateMenuTiles(); updateAccessibility()
+        if resizes { onMemberMenuResize?() }
+        return true
+    }
+
+    /// 整个分组要收起：菜单停在此刻的样子，跟着玻璃收走。
+    func abandonMemberMenu() {
+        if let opening = menus.active { finishMemberMenuSession(opening) }
+        menus.freeze()
+    }
+
+    private func finishMemberMenuSession(_ opening: PanelRowMenus.Opening) {
+        let menu = opening.grown.menu
+        (menu as? ShelfApplicationMenu)?.onItemsChanged = nil
+        menu.delegate?.menuDidClose?(menu)
+    }
+
+    /// 撤掉菜单，网格恢复原样。
+    func resetMemberMenu() {
+        guard !menus.isEmpty else { return }
+        abandonMemberMenu()
+        menus.removeAll()
+        restoreGrid()
+    }
+
+    private func restoreGrid() {
+        menuRows = [:]; grid.isScrollLocked = false
+        for tile in tiles { tile.menuShift = 0; tile.alphaValue = 1 }
+        updateMenuTiles(); updateAccessibility()
+        needsLayout = true
+    }
+
+    private func updateAccessibility() {
+        setAccessibilityChildren(tiles as [Any] + (menus.active.map { [$0.grown.clip.subviews.first as Any] } ?? []))
+    }
+
+    /// 开着菜单的图标保持选中的底色；指针移到菜单项上时换成淡底，强调色只留给那一项。
+    private func updateMenuTiles() {
+        let active = menus.active
+        for tile in tiles {
+            tile.menuState = tile.app.path == active?.key ? (active?.grown.hasHighlight == true ? .quiet : .selected) : .none
+        }
+    }
+
+    func advanceMemberMenu(delta: TimeInterval, reduceMotion: Bool) -> Bool {
+        guard !menus.isEmpty, !menus.isFrozen else { return false }
+        let moving = menus.step(delta, reduceMotion: reduceMotion)
+        if menus.isEmpty {
+            restoreGrid()
+            layoutSubtreeIfNeeded()
+            let y = min(max(0, grid.frame.height - scroll.contentSize.height), max(0, restingScroll))
+            if scroll.contentView.bounds.minY != y { scroll.contentView.scroll(to: CGPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView) }
+            for tile in tiles { tile.refreshHover() }
+            onInteractionFinished?()
+            return false
+        }
+        layoutGrid()
+        placeMemberMenus()
+        return moving
+    }
+
+    /// 菜单所在行以上的图标往上让，菜单放进空当。
+    private func placeMemberMenus() {
+        guard !menus.isEmpty else { return }
+        let cell = GroupGridDragGeometry.cell.height, height = gridHeight
+        for (index, tile) in tiles.enumerated() {
+            let row = index / columns
+            let shift = menus.openings.reduce(CGFloat(0)) { $0 + (row < (menuRows[$1.key] ?? 0) ? $1.gap : 0) }
+            if tile.menuShift != shift {
+                targetFrames[tile.app.path]?.origin.y += shift - tile.menuShift
+                tile.setFrameOrigin(CGPoint(x: tile.frame.minX, y: tile.frame.minY + shift - tile.menuShift))
+                tile.menuShift = shift
+            }
+            let alpha = menus.alpha(of: tile.app.path)
+            if tile.app.path != dragSource, abs(tile.alphaValue - alpha) > 0.004 || alpha == 1 { tile.alphaValue = alpha }
+        }
+        var top: CGFloat = 0
+        for opening in menus.openings {
+            let row = menuRows[opening.key] ?? 0
+            // 空当底边是这一行图标的上沿，下面别的空当把它也抬高。
+            let lifted = menus.openings.reduce(CGFloat(0)) { $0 + (row < (menuRows[$1.key] ?? 0) ? $1.gap : 0) }
+            let y = height - CGFloat(row) * cell + lifted
+            opening.place(in: CGRect(x: -Self.inset, y: y, width: bounds.width, height: opening.gap))
+            top = y + opening.gap
+        }
+        let y = menus.scrollOffset(resting: restingScroll, menuTop: top, viewport: scroll.contentSize.height, document: grid.frame.height)
+        if abs(scroll.contentView.bounds.minY - y) > 0.01 {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) { hoverMemberMenu() }
+    override func mouseExited(with event: NSEvent) { hoverMemberMenu() }
+    private func hoverMemberMenu() { menus.active?.grown.hover(atScreenPoint: NSEvent.mouseLocation) }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isShowingMemberMenu || super.acceptsFirstMouse(for: event) }
+    override func mouseDown(with event: NSEvent) { if !closeMemberMenu() { super.mouseDown(with: event) } }
+    override func flagsChanged(with event: NSEvent) {
+        if isShowingMemberMenu { reloadMemberMenu(option: event.modifierFlags.contains(.option)) } else { super.flagsChanged(with: event) }
+    }
+
+    /// 右键按下后不松手：菜单由谁显示就交给谁。
+    func menuPressDragged() { if !menus.trackPress(at: NSEvent.mouseLocation) { DockMenuPopover.shared.trackPress(at: NSEvent.mouseLocation) } }
+    func menuPressReleased() { if !menus.releasePress(at: NSEvent.mouseLocation) { DockMenuPopover.shared.releasePress(at: NSEvent.mouseLocation) } }
+
     private func menu(for app: AppReference) -> NSMenu {
         // 组内顺序直接拖动调整，菜单里只留移出分组。
         let extra: [NSMenuItem] = [
             ShelfMenuItem("移除分组") { [weak self] in
-                guard let self else { return }; self.group.apps.removeAll { $0.path == app.path }; self.commit()
+                guard let self else { return }; self.group.apps.removeAll { $0.path == app.path }
+                self.animateNextLayout = true; self.commit()
             }
         ]
         let menu = ShelfAppActions.applicationMenu(app, extraItems: extra, onActivate: { [weak self] in self?.onClose?(false) })
@@ -857,10 +1095,22 @@ private final class GroupTileView: NSView {
     weak var owner: GroupGridView?
     var onOpen: ((NSEvent.ModifierFlags) -> Void)?
     var onContext: (() -> NSMenu)?
-    var keyboardSelected = false { didSet { needsDisplay = true } }
+    var keyboardSelected = false { didSet { if oldValue != keyboardSelected { needsDisplay = true } } }
+    private var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
+    func clearHover() { hovered = false }
+    /// 菜单合拢后指针可能就停在自己上面，系统不会再发一次进入。
+    func refreshHover() {
+        guard let window, window.isVisible, owner?.isDragging != true, owner?.isShowingMemberMenu != true else { return }
+        hovered = window.convertToScreen(convert(bounds.intersection(visibleRect), to: nil)).contains(NSEvent.mouseLocation)
+    }
     var badge: String? { didSet { if oldValue != badge { needsDisplay = true; setAccessibilityValue(badge) } } }
     private var runtimeImage: NSImage?
     var displayedImage: NSImage? { runtimeImage }
+    enum MenuState { case none, selected, quiet }
+    /// 正开着自己的右键菜单。
+    var menuState = MenuState.none { didSet { if oldValue != menuState { needsDisplay = true } } }
+    /// 下面某一行撑开了菜单，自己往上让了多少。
+    var menuShift: CGFloat = 0
     private var runtimeIsRunning = false
     private var pressed = false
     private var down: NSEvent?
@@ -875,23 +1125,26 @@ private final class GroupTileView: NSView {
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel(app.name)
+        setAccessibilityLabel(ShelfAppActions.displayName(app))
         setAccessibilityIdentifier("group-app:" + app.path)
         // 名称不常显，与应用栏一致：指针停在图标上才出现提示。
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { nil }
-    override func mouseEntered(with event: NSEvent) { owner?.tileHovered(self, inside: true) }
-    override func mouseExited(with event: NSEvent) { owner?.tileHovered(self, inside: false) }
+    override func mouseEntered(with event: NSEvent) { hovered = owner?.isDragging != true && owner?.isShowingMemberMenu != true; owner?.tileHovered(self, inside: true) }
+    override func mouseExited(with event: NSEvent) { hovered = false; owner?.tileHovered(self, inside: false) }
     func setRuntime(_ snapshot: DockIconProvider.RuntimeAppearance) {
         guard runtimeImage !== snapshot.image || runtimeIsRunning != snapshot.isRunning else { return }
         runtimeImage = snapshot.image; runtimeIsRunning = snapshot.isRunning
         needsDisplay = true
     }
     override func draw(_ dirtyRect: NSRect) {
-        if keyboardSelected {
-            NSColor.selectedContentBackgroundColor.withAlphaComponent(0.16).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 12, yRadius: 12).fill()
+        // 指针移上去或键盘选中：整格铺上选中的颜色。面板圆角 20，格子离边 8～10，取 11 同心。
+        let highlighted = menuState == .none ? hovered || keyboardSelected : menuState == .selected
+        if highlighted || menuState == .quiet {
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            (highlighted ? NSColor.controlAccentColor : NSColor.white.withAlphaComponent(dark ? 0.18 : 0.5)).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 11, yRadius: 11).fill()
         }
         // 按下与应用栏一致，照系统 Dock 堆栈：只把图标颜色乘 0.4，不画选框、不改透明度。
         if pressed, let runtimeImage, let context = NSGraphicsContext.current?.cgContext {
@@ -900,7 +1153,7 @@ private final class GroupTileView: NSView {
             runtimeImage?.draw(in: iconRect)
         }
         if runtimeIsRunning {
-            NSColor.labelColor.withAlphaComponent(0.7).setFill()
+            (highlighted ? NSColor.white : NSColor.labelColor.withAlphaComponent(0.7)).setFill()
             NSBezierPath(ovalIn: CGRect(x: bounds.midX - 2, y: 3, width: 4, height: 4)).fill()
         }
         if let badge, !badge.isEmpty {
@@ -912,8 +1165,11 @@ private final class GroupTileView: NSView {
             (text as NSString).draw(at: CGPoint(x: rect.midX - (text as NSString).size(withAttributes: attributes).width / 2, y: rect.minY + 2), withAttributes: attributes)
         }
     }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { owner?.isShowingMemberMenu == true || super.acceptsFirstMouse(for: event) }
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
+        // 菜单开着时点别的图标只合拢菜单。
+        if owner?.closeMemberMenu() == true { return }
         down = event; didLocalDrag = false; pressed = true; needsDisplay = true
         owner?.tilePressed(self)
     }
@@ -938,8 +1194,8 @@ private final class GroupTileView: NSView {
     override func rightMouseDown(with event: NSEvent) {
         if let menu = onContext?() { owner?.presentMenu(menu, from: self, keyboard: false) }
     }
-    override func rightMouseDragged(with event: NSEvent) { DockMenuPopover.shared.trackPress(at: NSEvent.mouseLocation) }
-    override func rightMouseUp(with event: NSEvent) { DockMenuPopover.shared.releasePress(at: NSEvent.mouseLocation) }
+    override func rightMouseDragged(with event: NSEvent) { owner?.menuPressDragged() }
+    override func rightMouseUp(with event: NSEvent) { owner?.menuPressReleased() }
     override func accessibilityPerformPress() -> Bool { onOpen?([]); return true }
 
     /// 启动跳动，节奏与应用栏一致：每下约 0.39 秒，最多三下；跳完一下才检查是否已启动，不在半空停住。
@@ -973,6 +1229,9 @@ private final class GroupTileView: NSView {
 
 @MainActor
 private final class GroupDragDocumentView: NSView {
+    /// 菜单撑开时不滚动。
+    var isScrollLocked = false
+    override func scrollWheel(with event: NSEvent) { if !isScrollLocked { super.scrollWheel(with: event) } }
     var placeholder: CGRect? { didSet { if placeholder != oldValue { needsDisplay = true } } }
     override func draw(_ dirtyRect: NSRect) {
         guard let placeholder else { return }

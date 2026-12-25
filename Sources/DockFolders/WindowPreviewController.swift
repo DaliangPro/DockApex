@@ -1,33 +1,34 @@
 import AppKit
 @preconcurrency import ScreenCaptureKit
 
-/// 窗口预览：指针停在运行中的 App 上约 0.3 秒，在图标上方弹出它当前的窗口，每个窗口一张缩略图和标题，点按切到那个窗口。
+/// 窗口预览：指针停在运行中的 App 上约 0.3 秒，图标上方的玻璃里长出它当前的窗口，每个窗口一张缩略图和标题，点按切到那个窗口。
 /// 应用栏和分组面板里的 App 都支持。预览开着时移到别的 App 立即换内容；指针离开图标、预览和两者之间的通道 0.25 秒后收起。
-/// 与右键菜单一样用系统弹出框承载：弹出、收起动画，箭头和材质都和右键菜单一致。
+/// 底部应用栏从玻璃里直接长出来；分组成员的预览接在分组面板上面再长一截；左右应用栏单独弹出一块同款玻璃。
+/// 不用系统弹出框：那是另一种磨砂材质，每次弹出还会临时多占约 250 MB 图形内存。
 /// 缩略图只在悬停时用 ScreenCaptureKit 截取单个窗口，只存在内存里（不存盘、不上传），窗口关掉或 App 退出就丢掉；
 /// 最小化的窗口照样截（单窗口截取在最小化后仍能拿到画面，10-24 实测）；截到全透明的空画面就沿用上一张，没有就显示 App 图标。
 @MainActor
-final class WindowPreviewController: NSObject, NSPopoverDelegate {
+final class WindowPreviewController: NSObject {
     static let shared = WindowPreviewController()
     enum Source { case bar, group }
-    /// 弹出位置：与右键菜单相同的定位视图、图标矩形和弹出方向。
+    /// 预览的位置（屏幕坐标）：图标矩形、应用栏所在边，以及从应用栏哪里长出来（nil 为单独弹出）。
     struct Anchor {
-        let view: NSView
-        let rect: NSRect
-        let edge: NSRectEdge
+        let rect: CGRect
+        let position: DockPosition
+        let site: DockGrowthSite?
     }
 
     private(set) var isShown = false
     /// 预览出现时调用：应用栏、分组面板据此收起名称提示（预览里已有窗口标题）。
     var onShown: (() -> Void)?
-    private var popover: NSPopover?
+    private var panel: WindowPreviewPanel?
+    private var presentation: PopupPresentation?
     private var grid: WindowPreviewGridView?
-    private weak var anchorView: NSView?
-    private var anchorRect = NSRect.zero
-    private var anchorEdge = NSRectEdge.maxY
+    private var anchor: Anchor?
     private var app: AppReference?
     private var source = Source.bar
     private var pendingShow: DispatchWorkItem?
+    private var pendingSource = Source.bar
     private var currentAnchor: (@MainActor () -> Anchor?)?
     private var generation = 0
     private var leaveTimer: Timer?
@@ -40,19 +41,31 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
     /// anchor 在弹出那一刻才取，图标那时已放大到位，预览不会压住它。
     func hover(_ app: AppReference?, source: Source, anchor: @escaping @MainActor () -> Anchor?) {
         pendingShow?.cancel(); pendingShow = nil
+        // 已在后台读窗口、还没弹出的一起作废；开着的不动，它还在等截图。
+        if !isShown { generation += 1 }
         guard let app else { return }
         if isShown {
-            if app.path != self.app?.path || source != self.source { load(app, source: source, anchor: anchor) }
-            return
+            guard app.path != self.app?.path || source != self.source else { return }
+            // 分组里从成员移向上面的预览要路过别的成员：停一下才换，不会半路换掉。
+            guard source == .group else { load(app, source: source, anchor: anchor); return }
         }
+        let delay = isShown ? 0.2 : 0.3
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated { self?.load(app, source: source, anchor: anchor) }
         }
-        pendingShow = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        pendingShow = work; pendingSource = source
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// 窗口是否是预览弹出框（分组面板据此不把点预览当成点外面）。
+    /// 分组收起：它的成员还没弹出或已弹出的预览一起取消。
+    func groupClosed() {
+        if isShown, source == .group { hide() } else if pendingSource == .group {
+            pendingShow?.cancel(); pendingShow = nil
+            if !isShown { generation += 1 }
+        }
+    }
+
+    /// 窗口是否是预览面板（分组面板据此不把点预览当成点外面）。
     func owns(_ window: NSWindow?) -> Bool { window != nil && window === grid?.window }
 
     /// 仅诊断：只记数量与状态，不记窗口标题（属于用户内容）。
@@ -71,14 +84,40 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
         monitors = []
         guard isShown else { return }
         isShown = false
-        app = nil
-        popover?.close()
+        app = nil; anchor = nil
+        presentation?.dismiss {}
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        guard (notification.object as AnyObject?) === popover else { return }
-        popover = nil; grid = nil
-        if isShown { hide() }
+    private func makePanel() {
+        let panel = WindowPreviewPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "DockApex · 窗口预览"; panel.setAccessibilityTitle(panel.title)
+        panel.isReleasedWhenClosed = false; panel.isOpaque = false; panel.backgroundColor = .clear
+        panel.hasShadow = false; panel.hidesOnDeactivate = false
+        // 比分组面板再高一层：分组成员的预览接在它上面。
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 4)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications, .ignoresCycle]
+        let grid = WindowPreviewGridView()
+        let surface = PopupSurfaceView(content: grid, radius: DockGlassGrownShape.topRadius, dockGlass: true)
+        panel.contentView = surface
+        let presentation = PopupPresentation(panel: panel, surface: surface)
+        presentation.takesKey = false
+        presentation.showsArrow = !surface.usesDockGlass
+        presentation.onEvicted = { [weak self] in self?.hide() }
+        self.panel = panel; self.grid = grid; self.presentation = presentation
+    }
+
+    /// 单独弹出时的位置：图标外侧 12 点，不出屏幕。能从应用栏长出时只用到尺寸。
+    private func frame(for size: CGSize, anchor: Anchor) -> CGRect {
+        let middle = CGPoint(x: anchor.rect.midX, y: anchor.rect.midY)
+        let visible = (NSScreen.screens.first { $0.frame.contains(middle) } ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let origin: CGPoint
+        switch anchor.position {
+        case .bottom: origin = CGPoint(x: anchor.rect.midX - size.width / 2, y: anchor.rect.maxY + 12)
+        case .left: origin = CGPoint(x: anchor.rect.maxX + 12, y: anchor.rect.midY - size.height / 2)
+        case .right: origin = CGPoint(x: anchor.rect.minX - size.width - 12, y: anchor.rect.midY - size.height / 2)
+        }
+        return CGRect(x: max(visible.minX + 12, min(origin.x, visible.maxX - size.width - 12)),
+                      y: max(visible.minY + 12, min(origin.y, visible.maxY - size.height - 12)), width: size.width, height: size.height)
     }
 
     private func load(_ app: AppReference, source: Source, anchor: @escaping @MainActor () -> Anchor?) {
@@ -89,12 +128,13 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
             guard let self, self.generation == token else { return }
             let windows = Array(snapshot.windows.prefix(WindowPreviewGridView.maxWindows))
             self.prune(pid: snapshot.processIdentifier, keeping: Set(snapshot.windows.compactMap(\.cgWindowID)))
-            guard !windows.isEmpty, let anchor = anchor(), anchor.view.window?.isVisible == true else { self.hide(); return }
+            guard !windows.isEmpty, let anchor = anchor() else { self.hide(); return }
             self.present(app, windows: windows, pid: snapshot.processIdentifier, source: source, anchor: anchor, token: token)
         }
     }
 
     private func present(_ app: AppReference, windows: [AppWindowInfo], pid: pid_t, source: Source, anchor: Anchor, token: Int) {
+        let previous = self.app
         self.app = app; self.source = source
         let thumbnails = self.thumbnails.compactMapValues { $0.pid == pid ? $0.image : nil }
         let select: (AppWindowInfo) -> Void = { [weak self] window in
@@ -103,7 +143,7 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
         }
         // 关闭按钮：按窗口自己的关闭按钮，不切过去；等关闭动画走完再刷新，没窗口了就收起。
         // 有未存内容时应用会弹存储提示、窗口还在，刷新后仍会列出。
-        let close: (AppWindowInfo) -> Void = { window in
+        let close: (AppWindowInfo) -> Void = { [weak self] window in
             AppWindowService.shared.close(window, in: app) { [weak self] result in
                 guard result.succeeded else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -112,29 +152,15 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
                 }
             }
         }
-        // 同一个定位视图（同一条应用栏、同一个分组面板）里换 App：原地换内容并挪箭头，不重新弹出。
-        if let popover, popover.isShown, let grid, anchorView === anchor.view {
-            grid.configure(windows: windows, thumbnails: thumbnails, appIcon: ShelfAppActions.icon(app), onSelect: select, onClose: close)
-            popover.contentSize = grid.preferredSize
-            popover.positioningRect = anchor.rect
-        } else {
-            popover?.close()
-            let grid = WindowPreviewGridView()
-            grid.configure(windows: windows, thumbnails: thumbnails, appIcon: ShelfAppActions.icon(app), onSelect: select, onClose: close)
-            let controller = NSViewController()
-            controller.view = grid
-            let popover = NSPopover()
-            popover.contentViewController = controller
-            popover.contentSize = grid.preferredSize
-            popover.behavior = .applicationDefined
-            popover.animates = true
-            popover.delegate = self
-            self.popover = popover; self.grid = grid
-            popover.show(relativeTo: anchor.rect, of: anchor.view, preferredEdge: anchor.edge)
-            // 点选、点关闭时不激活本应用、不抢走当前 App 的键盘焦点。
-            if let panel = grid.window as? NSPanel { panel.preventActivation(); panel.becomesKeyOnlyIfNeeded = true }
-        }
-        anchorView = anchor.view; anchorRect = anchor.rect; anchorEdge = anchor.edge
+        if panel == nil { makePanel() }
+        guard let grid, let presentation else { return }
+        // 换了 App 或刚出现才重新展开；同一个 App 只是窗口增减时原地改尺寸。
+        let fresh = !isShown || previous?.path != app.path || self.anchor?.site?.rides != anchor.site?.rides
+        grid.configure(windows: windows, thumbnails: thumbnails, appIcon: ShelfAppActions.icon(app), onSelect: select, onClose: close)
+        self.anchor = anchor
+        presentation.site = anchor.site
+        presentation.setLayout(frame: frame(for: grid.preferredSize, anchor: anchor), anchor: anchor.rect, position: anchor.position)
+        if fresh { presentation.present() }
         if !isShown {
             isShown = true
             installMonitors()
@@ -163,11 +189,11 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
     }
 
     private func checkPointer() {
-        guard isShown, let window = grid?.window, let view = anchorView, let host = view.window else { return }
+        guard isShown, let window = panel, let place = anchor else { return }
         let point = NSEvent.mouseLocation
-        let anchor = host.convertToScreen(view.convert(anchorRect, to: nil))
-        let hull = anchor.union(window.frame)
-        let corridor = anchorEdge == .maxY || anchorEdge == .minY
+        grid?.updateHover(at: point)
+        let anchor = place.rect, hull = anchor.union(window.frame)
+        let corridor = place.position == .bottom
             ? CGRect(x: anchor.minX - 10, y: hull.minY, width: anchor.width + 20, height: hull.height)
             : CGRect(x: hull.minX, y: anchor.minY - 10, width: hull.width, height: anchor.height + 20)
         if window.frame.insetBy(dx: -8, dy: -8).contains(point) || corridor.contains(point) { outsideSince = nil; return }
@@ -187,16 +213,8 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
             for target in targets {
                 guard !Task.isCancelled else { return }
                 guard let window = content.windows.first(where: { $0.windowID == target.number && $0.owningApplication?.processID == pid }) else { continue }
-                let size = target.frame?.size ?? window.frame.size
-                guard size.width > 20, size.height > 20 else { continue }
-                let scale = min(1, 480 / max(size.width, size.height))
-                let configuration = SCStreamConfiguration()
-                configuration.width = max(1, Int(size.width * scale)); configuration.height = max(1, Int(size.height * scale))
-                configuration.showsCursor = false; configuration.capturesAudio = false
-                configuration.ignoreShadowsSingleWindow = true; configuration.shouldBeOpaque = false
-                guard let image = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window),
-                                                                              configuration: configuration),
-                      Self.hasVisiblePixels(image), !Task.isCancelled else { continue }
+                guard let image = await WindowCapture.image(of: window, size: target.frame?.size ?? window.frame.size, longSide: 480),
+                      !Task.isCancelled else { continue }
                 await self?.store(image, for: target.number, pid: pid, token: token)
             }
         }
@@ -207,17 +225,6 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
         if generation == token { grid?.setThumbnail(image, for: number) }
     }
 
-    /// 缩到 8×8 看有没有不透明的点。
-    nonisolated private static func hasVisiblePixels(_ image: CGImage) -> Bool {
-        var pixels = [UInt8](repeating: 0, count: 8 * 8 * 4)
-        return pixels.withUnsafeMutableBytes { buffer in
-            guard let context = CGContext(data: buffer.baseAddress, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
-                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return true }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
-            return stride(from: 3, to: buffer.count, by: 4).contains { buffer[$0] > 8 }
-        }
-    }
-
     /// 只留这个进程现存窗口的缩略图；总数超过 64 张时清空重来，内存里不长期攒画面。
     private func prune(pid: pid_t, keeping alive: Set<CGWindowID>) {
         thumbnails = thumbnails.filter { $0.value.pid != pid || alive.contains($0.key) }
@@ -226,11 +233,18 @@ final class WindowPreviewController: NSObject, NSPopoverDelegate {
     }
 }
 
+/// 预览的窗口不接收键盘：点选、点关闭时不激活本应用、不抢走当前 App 的输入焦点。
+@MainActor
+private final class WindowPreviewPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 /// 预览面板内容：每行最多 4 个窗口，缩略图等比放进固定框，下面一行标题；最小化的标出来。
 @MainActor
 final class WindowPreviewGridView: NSView {
     static let maxWindows = 12
-    private static let padding: CGFloat = 10, spacing: CGFloat = 8, columns = 4
+    private static let padding: CGFloat = 6, spacing: CGFloat = 0, columns = 4
     private var tiles: [WindowPreviewTile] = []
 
     override var isFlipped: Bool { true }
@@ -259,6 +273,13 @@ final class WindowPreviewGridView: NSView {
     var tileCount: Int { tiles.count }
     var thumbnailCount: Int { tiles.filter(\.hasThumbnail).count }
 
+    /// 按指针位置选中下面那个窗口，不只靠系统的进出通知：内容换掉、面板滑动时指针没动也要跟上。
+    func updateHover(at screenPoint: CGPoint) {
+        guard let window else { return }
+        let point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+        for tile in tiles { tile.hovered = window.frame.contains(screenPoint) && tile.frame.contains(point) }
+    }
+
     func setThumbnail(_ image: CGImage, for number: CGWindowID) {
         tiles.first { $0.info.cgWindowID == number }?.setImage(image)
     }
@@ -277,16 +298,19 @@ final class WindowPreviewGridView: NSView {
 @MainActor
 private final class WindowPreviewTile: NSView {
     static let thumbnail = CGSize(width: 176, height: 110)
-    static let size = CGSize(width: thumbnail.width, height: thumbnail.height + 21)
+    /// 缩略图四周留 6，选中时整格铺强调色：面板圆角 20 减去四周 6 是格子的 14，再减 6 是缩略图的 8，三层同心。
+    static let margin: CGFloat = 6
+    static let size = CGSize(width: thumbnail.width + margin * 2, height: thumbnail.height + margin + 23)
+    private static let box = CGRect(x: margin, y: margin, width: thumbnail.width, height: thumbnail.height)
     let info: AppWindowInfo
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)? { didSet { closeButton.onPress = onClose } }
     /// 关闭按钮贴在缩略图框（灰色圆角框）的右上角，上、右各留 4 点，不随画面大小移动。
-    private let closeButton = WindowPreviewCloseButton(frame: CGRect(x: WindowPreviewTile.thumbnail.width - 22, y: 4, width: 18, height: 18))
+    private let closeButton = WindowPreviewCloseButton(frame: CGRect(x: WindowPreviewTile.box.maxX - 22, y: WindowPreviewTile.box.minY + 4, width: 18, height: 18))
     private let appIcon: NSImage
     private let imageLayer = CALayer()
-    private let title = NSTextField(labelWithString: "")
-    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true; closeButton.isHidden = !hovered } } }
+    private let title = GlassLabel.make("", font: .systemFont(ofSize: 11))
+    var hovered = false { didSet { if hovered != oldValue { needsDisplay = true; closeButton.isHidden = !hovered; title.isOnAccent = hovered } } }
     private(set) var hasThumbnail = false
 
     override var isFlipped: Bool { true }
@@ -297,13 +321,11 @@ private final class WindowPreviewTile: NSView {
         super.init(frame: CGRect(origin: .zero, size: Self.size))
         wantsLayer = true
         imageLayer.contentsGravity = .resizeAspect
-        imageLayer.cornerRadius = 5
+        imageLayer.cornerRadius = 8
         imageLayer.masksToBounds = true
         imageLayer.minificationFilter = .trilinear
         layer?.addSublayer(imageLayer)
         title.stringValue = (window.title.isEmpty ? "未命名窗口" : window.title) + (window.isMinimized ? "（已最小化）" : "")
-        title.font = .systemFont(ofSize: 10)
-        title.textColor = .labelColor
         title.lineBreakMode = .byTruncatingMiddle
         title.alignment = .center
         addSubview(title)
@@ -319,14 +341,14 @@ private final class WindowPreviewTile: NSView {
     /// 有画面就等比放进缩略图框；没有（还没截到、截取失败）就在框中间放 App 图标。
     func setImage(_ image: CGImage?) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        let box = CGRect(origin: .zero, size: Self.thumbnail)
-        hasThumbnail = image != nil
+        let box = Self.box
+        hasThumbnail = image != nil; needsDisplay = true
         if let image {
             imageLayer.contents = image
             let ratio = min(box.width / CGFloat(image.width), box.height / CGFloat(image.height))
             let fitted = CGSize(width: CGFloat(image.width) * ratio, height: CGFloat(image.height) * ratio)
             imageLayer.frame = CGRect(x: box.midX - fitted.width / 2, y: box.midY - fitted.height / 2, width: fitted.width, height: fitted.height)
-            imageLayer.cornerRadius = 5
+            imageLayer.cornerRadius = 8
         } else {
             imageLayer.contents = appIcon.cgImage(forProposedRect: nil, context: nil, hints: nil)
             imageLayer.frame = CGRect(x: box.midX - 26, y: box.midY - 26, width: 52, height: 52)
@@ -337,14 +359,18 @@ private final class WindowPreviewTile: NSView {
 
     override func layout() {
         super.layout()
-        title.frame = CGRect(x: 0, y: Self.thumbnail.height + 5, width: bounds.width, height: 15)
+        title.frame = CGRect(x: Self.margin, y: Self.box.maxY + 4, width: Self.thumbnail.width, height: 15)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let box = CGRect(origin: .zero, size: Self.thumbnail).insetBy(dx: -4, dy: -4)
-        let path = NSBezierPath(roundedRect: box.insetBy(dx: 4, dy: 4), xRadius: 6, yRadius: 6)
-        (hovered ? NSColor.labelColor.withAlphaComponent(0.16) : NSColor.labelColor.withAlphaComponent(0.06)).setFill()
-        path.fill()
+        if hovered {
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 14, yRadius: 14).fill()
+        } else if !hasThumbnail {
+            // 还没有画面、只放 App 图标时，给一块淡底示意窗口的位置。
+            NSColor.labelColor.withAlphaComponent(0.08).setFill()
+            NSBezierPath(roundedRect: Self.box, xRadius: 8, yRadius: 8).fill()
+        }
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }

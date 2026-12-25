@@ -67,22 +67,34 @@ struct NativeDockRecoverySession: Codable, Sendable {
     var restoredKeys: [String]
     var preservedKeys: [String]
     var finishedAt: Date?
+
+    func replacing(changes: [NativeDockPreferenceChange]) -> Self {
+        Self(version: version, id: id, mainPID: mainPID, mainIdentity: mainIdentity, userID: userID, createdAt: createdAt,
+             changes: changes, phase: phase, attemptedKeys: attemptedKeys, restoredKeys: restoredKeys,
+             preservedKeys: preservedKeys, finishedAt: finishedAt)
+    }
 }
 
 /// 主应用和一次性恢复子进程共用同一恢复逻辑；不会安装 LaunchAgent 或后台服务。
 enum NativeDockRecovery {
     static let domain = "com.apple.dock"
     static let legacyKeys = Set(["autohide", "autohide-delay"])
+    /// 旧版 v2 恢复记录使用的字段，仅用于校验和恢复已有备份。
     static let animationKeys = Set(["mineffect", "genie-speed"])
-    /// 影子模式：系统 Dock 保持显示负责占位与最小化终点，内容精简并由应用栏覆盖。
-    static let shadowKeys = Set(["autohide", "persistent-apps", "persistent-others", "show-recents", "magnification", "tilesize", "orientation"])
-    static let allowedKeys = legacyKeys.union(animationKeys).union(shadowKeys)
-    /// 经典模式（会话 v4）下由本应用运行中反复调整的键：隐藏系统 Dock 的图标尺寸，用来让最小化终点对准应用栏。
+    /// 旧版 v3 恢复记录使用的字段，仅用于校验和恢复已有备份。
+    static let legacyVisibleDockKeys = Set(["autohide", "persistent-apps", "persistent-others", "show-recents", "magnification", "tilesize", "orientation"])
+    /// 经典模式（会话 v4–v6）下由本应用运行中反复调整的键：隐藏系统 Dock 的图标尺寸，用来让最小化终点对准应用栏。
     /// 进入时不写；第一次调整前登记为已尝试。恢复时只要与原值不同就写回原值，不按“是否仍等于写入值”判断。
     static let managedKeys = Set(["tilesize"])
+    /// 会话 v5 在自制应用栏运行期间将最小化效果切为无穿底长尾巴的 scale，退出或崩溃时条件恢复用户原值。
+    static let classicEffectKeys = Set(["mineffect"])
+    /// 会话 v6 在隐藏系统 Dock 期间将 autohide-time-modifier 置为 0，消除调度中心退场唤醒或改尺寸收起时 0.25s 的滑出窗口；退出或崩溃时删除或恢复原值。
+    static let missionControlHideKeys = Set(["autohide-time-modifier"])
+    static let v6EffectKeys = classicEffectKeys.union(missionControlHideKeys)
+    static let allowedKeys = legacyKeys.union(animationKeys).union(legacyVisibleDockKeys).union(missionControlHideKeys)
 
     static func isManaged(_ key: String, in session: NativeDockRecoverySession) -> Bool {
-        session.version == 4 && managedKeys.contains(key)
+        (4...6).contains(session.version) && managedKeys.contains(key)
     }
 
     struct Location: Sendable {
@@ -141,7 +153,9 @@ enum NativeDockRecovery {
         let value = try PropertyListDecoder().decode(NativeDockRecoverySession.self, from: Data(contentsOf: url))
         let keys = Set(value.changes.map(\.key))
         let validVersion = (value.version == 1 && keys == legacyKeys) || (value.version == 2 && keys == legacyKeys.union(animationKeys))
-            || (value.version == 3 && keys == shadowKeys) || (value.version == 4 && keys == legacyKeys.union(managedKeys))
+            || (value.version == 3 && keys == legacyVisibleDockKeys) || (value.version == 4 && keys == legacyKeys.union(managedKeys))
+            || (value.version == 5 && keys == legacyKeys.union(managedKeys).union(classicEffectKeys))
+            || (value.version == 6 && keys == legacyKeys.union(managedKeys).union(v6EffectKeys))
         guard validVersion, value.userID == getuid(), value.changes.count == keys.count,
               Set(value.attemptedKeys).isSubset(of: keys), Set(value.restoredKeys).isSubset(of: keys),
               Set(value.preservedKeys).isSubset(of: keys) else {
@@ -150,11 +164,92 @@ enum NativeDockRecovery {
         return value
     }
 
+    /// 恢复要用的会话。`isRebuilt`：当前记录读不出来，由备份补上，写过哪些键要按系统现在的值判断。
+    struct Current {
+        var session: NativeDockRecoverySession
+        var isRebuilt = false
+    }
+
+    /// 断电或崩溃后，两份记录可能差一步，或有一份读不出来，按还能用的那份继续。必须持有会话锁。
+    static func loadCurrent(at location: Location) throws -> Current {
+        let session: NativeDockRecoverySession
+        do { session = try load(location.state) } catch {
+            // 每次会话都先写备份再写当前记录，最新的备份就是这次会话的。
+            let files = (try? FileManager.default.contentsOfDirectory(at: location.backups, includingPropertiesForKeys: nil)) ?? []
+            guard let newest = files.filter({ $0.pathExtension == "plist" }).compactMap({ try? load($0) })
+                .max(by: { $0.createdAt < $1.createdAt }) else { throw error }
+            return Current(session: newest, isRebuilt: true)
+        }
+        // 当前记录本身是完整的，备份读不出来不影响恢复。
+        guard session.phase != .inactive, let baseline = try? load(location.backup(session.id)) else { return Current(session: session) }
+        return Current(session: try reconciled(session, with: baseline))
+    }
+
+    /// 两份记录只差受管键的原值时，用备份里的：改原值先写备份，它就是用户最后选的。其他不一致不是本应用写得出来的，仍拒绝恢复。
+    static func reconciled(_ session: NativeDockRecoverySession, with baseline: NativeDockRecoverySession) throws -> NativeDockRecoverySession {
+        let matches = baseline.id == session.id && baseline.version == session.version
+            && baseline.mainPID == session.mainPID && baseline.mainIdentity == session.mainIdentity
+            && baseline.changes.count == session.changes.count
+            && zip(baseline.changes, session.changes).allSatisfy {
+                $0 == $1 || ($0.key == $1.key && $0.applied == $1.applied && isManaged($0.key, in: session))
+            }
+        guard matches else { throw NativeDockError.message("Dock 恢复备份与当前会话不一致。") }
+        return session.replacing(changes: baseline.changes)
+    }
+
+    /// 当前记录丢失时，推断这次会话写过哪些键。弹出延迟是本应用设的值，它已经不在就说明早已恢复过，什么都不动，
+    /// 免得把用户后来自己开的自动隐藏关掉。
+    static func inferredAttempts(_ session: NativeDockRecoverySession, current: [String: NativeDockPreferenceValue]) -> [String] {
+        let changed = session.changes.filter { $0.original != $0.applied }
+        if let delay = changed.first(where: { $0.key == "autohide-delay" }), current[delay.key] != delay.applied { return [] }
+        let written = changed.filter { current[$0.key] == $0.applied }.map(\.key)
+        guard !written.isEmpty else { return [] }
+        return written + session.changes.map(\.key).filter { isManaged($0, in: session) && !written.contains($0) }
+    }
+
+    /// 运行中换掉会话里某个键的记录，备份和当前记录一起改。备份只换这一项，其余保持进入时的样子。必须持有会话锁。
+    static func replaceChange(_ key: String, in session: NativeDockRecoverySession, at location: Location,
+                              _ transform: (NativeDockPreferenceChange) -> NativeDockPreferenceChange) throws {
+        let baseline = try load(location.backup(session.id))
+        guard baseline.id == session.id, baseline.changes == session.changes,
+              session.changes.contains(where: { $0.key == key }) else {
+            throw NativeDockError.message("Dock 恢复备份与当前会话不一致，未改 \(key)。")
+        }
+        func replacing(_ value: NativeDockRecoverySession) -> NativeDockRecoverySession {
+            value.replacing(changes: value.changes.map { $0.key == key ? transform($0) : $0 })
+        }
+        // 先改备份：两次写之间断电或崩溃时，恢复以备份里的新值为准（见 reconciled）。
+        try save(replacing(baseline), at: location.backup(session.id))
+        try save(replacing(session), at: location.state)
+    }
+
     static func save(_ session: NativeDockRecoverySession, at url: URL) throws {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        try encoder.encode(session).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let data = try encoder.encode(session)
+        // 先写临时文件再换名，两步都落盘后才返回：之后改的系统 Dock 设置不会比这份记录先存下来，断电也不会留下半截文件。
+        let directory = url.deletingLastPathComponent()
+        let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).tmp")
+        try withDescriptor(temporary, O_WRONLY | O_CREAT | O_TRUNC) { descriptor in
+            try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: data)
+            try settleOnDisk(descriptor)
+        }
+        guard rename(temporary.path, url.path) == 0 else { throw NativeDockError.message("无法保存 Dock 恢复记录。") }
+        try withDescriptor(directory, O_RDONLY, settleOnDisk)
+    }
+
+    private static func withDescriptor(_ url: URL, _ flags: Int32, _ body: (Int32) throws -> Void) throws {
+        let descriptor = open(url.path, flags | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw NativeDockError.message("无法写入 Dock 恢复记录。") }
+        defer { close(descriptor) }
+        try body(descriptor)
+    }
+
+    /// 只保证先后次序，约 1 毫秒；磁盘格式不支持时改用普通同步。
+    private static func settleOnDisk(_ descriptor: Int32) throws {
+        guard fcntl(descriptor, F_BARRIERFSYNC) == 0 || fsync(descriptor) == 0 else {
+            throw NativeDockError.message("Dock 恢复记录尚未存到磁盘。")
+        }
     }
 
     static func synchronize() throws {
@@ -232,7 +327,7 @@ enum NativeDockRecovery {
         }
     }
 
-    /// 恢复时要写的值；nil 表示保留当前值。影子会话（v3）的固定项若被别的程序改过（例如安装程序往 Dock 里加了自己），
+    /// 恢复时要写的值；nil 表示保留当前值。旧版 v3 会话的固定项若被别的程序改过（例如安装程序往 Dock 里加了自己），
     /// 原先整份保留，用户原来的固定项就回不来、只剩小间隔加新图标；现在写回原有固定项，再把新加的补在后面。
     static func restoreTarget(_ change: NativeDockPreferenceChange, current: NativeDockPreferenceValue?,
                               in session: NativeDockRecoverySession) -> NativeDockPreferenceValue? {
@@ -252,31 +347,36 @@ enum NativeDockRecovery {
         return try? .encoding(base + added)
     }
 
+    /// 恢复时对系统 Dock 的读写和重载；离线检查换成假的，不碰真实设置。
+    struct DockAccess {
+        var synchronize: () throws -> Void = NativeDockRecovery.synchronize
+        var read: (String) throws -> NativeDockPreferenceValue = NativeDockRecovery.read
+        var write: (NativeDockPreferenceValue, String) throws -> Void = { try NativeDockRecovery.write($0, key: $1) }
+        var reload: ([String: NativeDockPreferenceValue]) throws -> Void = { try NativeDockRecovery.restartCurrentUserDock(expecting: $0) }
+    }
+
     /// 必须持有会话锁。UUID 不匹配时只返回，旧恢复子进程不能覆盖新会话。
     @discardableResult
-    static func restoreLocked(at location: Location, expectedID: UUID) throws -> Bool {
+    static func restoreLocked(at location: Location, expectedID: UUID, dock: DockAccess = DockAccess()) throws -> Bool {
         guard FileManager.default.fileExists(atPath: location.state.path) else { return false }
-        var session = try load(location.state)
+        let loaded = try loadCurrent(at: location)
+        var session = loaded.session
         guard session.id == expectedID, session.phase != .inactive else { return false }
-        let baseline = try load(location.backup(session.id))
-        guard baseline.id == session.id, baseline.changes == session.changes,
-              baseline.mainPID == session.mainPID, baseline.mainIdentity == session.mainIdentity else {
-            throw NativeDockError.message("Dock 恢复备份与当前会话不一致。")
-        }
-        try synchronize()
+        try dock.synchronize()
         var current: [String: NativeDockPreferenceValue] = [:]
-        for change in session.changes { current[change.key] = try read(change.key) }
+        for change in session.changes { current[change.key] = try dock.read(change.key) }
+        if loaded.isRebuilt { session.attemptedKeys = inferredAttempts(session, current: current) }
         let candidates = restoreCandidates(session, current: current)
         session.phase = .restoring
         try save(session, at: location.state)
         var written: [String: NativeDockPreferenceValue] = [:]
         for change in candidates {
             // 再读一次，缩小与用户手动修改同时发生时的竞争窗口。
-            let now = try read(change.key)
+            let now = try dock.read(change.key)
             guard let target = restoreTarget(change, current: now, in: session) else { continue }
-            try write(target, key: change.key)
-            try synchronize()
-            guard try read(change.key) == target else {
+            try dock.write(target, change.key)
+            try dock.synchronize()
+            guard try dock.read(change.key) == target else {
                 throw NativeDockError.message("\(change.key) 恢复后的值核对失败；备份仍然保留。")
             }
             written[change.key] = target
@@ -287,7 +387,7 @@ enum NativeDockRecovery {
             !session.restoredKeys.contains(key) && session.changes.first(where: { $0.key == key })?.original != current[key]
         }
         // 即使上次恢复在写值后崩溃，也需要重新加载 Dock 使已恢复的偏好生效。
-        if !session.attemptedKeys.isEmpty { try restartCurrentUserDock(expecting: written) }
+        if !session.attemptedKeys.isEmpty { try dock.reload(written) }
         session.phase = .inactive
         session.finishedAt = Date()
         try save(session, at: location.state)
@@ -337,8 +437,23 @@ enum NativeDockRecovery {
                                        id: UUID, pid: Int32, identity: String) throws -> Bool {
         guard location.backup(id).standardizedFileURL == backupURL.standardizedFileURL,
               FileManager.default.fileExists(atPath: location.state.path) else { return false }
-        let current = try load(location.state)
+        let current = try loadCurrent(at: location).session
         return current.id == id && current.mainPID == pid && current.mainIdentity == identity && current.phase != .inactive
+    }
+
+    /// 恢复子进程的重试节奏：每 0.5 秒看一次；连续失败 10 次后逐次加倍，最长 60 秒。同样的错误只记一次日志。
+    struct Retry {
+        private(set) var failures = 0
+        private var lastMessage: String?
+        var delay: TimeInterval { failures <= 10 ? 0.5 : min(60, 0.5 * pow(2, Double(failures - 10))) }
+
+        mutating func succeeded() { failures = 0; lastMessage = nil }
+        /// 返回这次的错误要不要写进日志。
+        mutating func failed(_ message: String) -> Bool {
+            failures += 1
+            defer { lastMessage = message }
+            return message != lastMessage
+        }
     }
 
     /// 纯内存 fixture：不读写 Dock 偏好、不终止任何进程。
@@ -411,11 +526,36 @@ enum NativeDockRecovery {
         session = NativeDockRecoverySession(version: 3, id: UUID(), mainPID: getpid(),
             mainIdentity: processIdentity(getpid()) ?? "test", userID: getuid(), createdAt: Date(),
             changes: [tiles], phase: .active, attemptedKeys: ["persistent-apps"], restoredKeys: [], preservedKeys: [])
-        try check(restoreTarget(tiles, current: spacer, in: session) == pinned, "影子会话固定项未被改动时写回原值")
+        try check(restoreTarget(tiles, current: spacer, in: session) == pinned, "旧版 v3 会话固定项未被改动时写回原值")
         try check(restoreTarget(tiles, current: try .encoding([spacerTile, installer]), in: session) == (try .encoding([mail, safari, installer])),
                   "安装程序加进 Dock 的图标补在原有固定项后面")
         try check(restoreTarget(tiles, current: pinned, in: session) == nil, "已是原值时不重复写")
-        return "通过 23 项恢复 fixture：影子会话固定项被改过时合并写回、影子模式固定项按内容比较、v1 两字段与 v2 四字段条件恢复、v4 图标尺寸调整后写回原值、用户更改保留、原缺失键删除、部分写入、备份往返与 PID 身份。未修改系统偏好。"
+        session = NativeDockRecoverySession(version: 5, id: UUID(), mainPID: getpid(),
+            mainIdentity: processIdentity(getpid()) ?? "test", userID: getuid(), createdAt: Date(),
+            changes: changes + [NativeDockPreferenceChange(key: "mineffect", original: genie, applied: scale),
+                                NativeDockPreferenceChange(key: "tilesize", original: size37, applied: size37)],
+            phase: .active, attemptedKeys: ["autohide", "autohide-delay", "mineffect", "tilesize"], restoredKeys: [], preservedKeys: [])
+        try check(restoreCandidates(session, current: ["autohide": on, "autohide-delay": long, "mineffect": scale, "tilesize": size31]).count == 4,
+                  "v5 会话恢复隐藏、缩放效果与调整过的图标尺寸")
+        try check(!restoreCandidates(session, current: ["autohide": on, "autohide-delay": long, "mineffect": try .encoding("suck"), "tilesize": size37]).map(\.key).contains("mineffect"),
+                  "v5 会话保留用户运行中手动修改的最小化效果")
+        let slowAutoShow = try NativeDockPreferenceValue.encoding(600.0)
+        session = NativeDockRecoverySession(version: 6, id: UUID(), mainPID: getpid(),
+            mainIdentity: processIdentity(getpid()) ?? "test", userID: getuid(), createdAt: Date(),
+            changes: changes + [NativeDockPreferenceChange(key: "autohide-time-modifier", original: absent, applied: slowAutoShow),
+                                NativeDockPreferenceChange(key: "mineffect", original: genie, applied: scale),
+                                NativeDockPreferenceChange(key: "tilesize", original: size37, applied: size37)],
+            phase: .active, attemptedKeys: ["autohide", "autohide-delay", "autohide-time-modifier", "mineffect", "tilesize"],
+            restoredKeys: [], preservedKeys: [])
+        let v6Restored = restoreCandidates(session, current: ["autohide": on, "autohide-delay": long, "autohide-time-modifier": slowAutoShow,
+                                                              "mineffect": scale, "tilesize": size31])
+        try check(v6Restored.count == 5, "v6 会话恢复隐藏、滑出时长、缩放效果与调整过的图标尺寸")
+        try check(v6Restored.first(where: { $0.key == "autohide-time-modifier" })?.original.data == nil,
+                  "v6 会话在滑出时长原缺失时删除新增键")
+        try check(!restoreCandidates(session, current: ["autohide": on, "autohide-delay": long, "autohide-time-modifier": short,
+                                                        "mineffect": scale, "tilesize": size37]).map(\.key).contains("autohide-time-modifier"),
+                  "v6 会话保留用户运行中手动修改的滑出时长")
+        return "通过 28 项恢复 fixture：旧版 v3 会话固定项被改过时合并写回、旧版 v3 固定项按内容比较、v1 两字段与 v2 四字段条件恢复、v4–v6 图标尺寸与缩放效果及滑出时长恢复、用户更改保留、原缺失键删除、部分写入、备份往返与 PID 身份。未修改系统偏好。"
     }
 }
 
@@ -425,7 +565,6 @@ final class NativeDockCoordinator {
     private let watchdogExecutable: URL
     private var sessionID: UUID?
     private var watchdog: Process?
-    private var animationRecoveryTask: Task<Void, Never>?
     private var entered = false
     var isActive: Bool {
         guard entered, let sessionID, let session = try? NativeDockRecovery.load(location.state) else { return false }
@@ -437,13 +576,7 @@ final class NativeDockCoordinator {
         self.watchdogExecutable = watchdogExecutable
     }
 
-    struct ShadowConfiguration: Equatable, Sendable {
-        var tileSize: Double
-        var orientation: String
-    }
-    private(set) var shadow: ShadowConfiguration?
-
-    func enter(suppressNativeMinimization: Bool = false, shadow: ShadowConfiguration? = nil) throws {
+    func enter() throws {
         if isActive { return }
         guard FileManager.default.isExecutableFile(atPath: watchdogExecutable.path),
               let identity = NativeDockRecovery.processIdentity(getpid()) else {
@@ -452,7 +585,7 @@ final class NativeDockCoordinator {
         let id = UUID()
         try NativeDockRecovery.withLock(at: location) {
             if FileManager.default.fileExists(atPath: location.state.path) {
-                let previous = try NativeDockRecovery.load(location.state)
+                let previous = try NativeDockRecovery.loadCurrent(at: location).session
                 if previous.phase != .inactive {
                     guard !NativeDockRecovery.ownerIsAlive(previous) else {
                         throw NativeDockError.message("另一个 DockApex 会话正在管理系统 Dock。")
@@ -461,40 +594,22 @@ final class NativeDockCoordinator {
                 }
             }
             try NativeDockRecovery.synchronize()
-            var changes: [NativeDockPreferenceChange]
-            if let shadow {
-                // 固定项为空时系统 Dock 会自动填回旧列表；保留一个小间隔即可让它只显示访达、运行中应用和废纸篓。
-                changes = try [
-                    NativeDockPreferenceChange(key: "autohide", original: NativeDockRecovery.read("autohide"), applied: .encoding(false)),
-                    NativeDockPreferenceChange(key: "persistent-apps", original: NativeDockRecovery.read("persistent-apps"), applied: .encoding([["tile-type": "small-spacer-tile", "tile-data": [String: Any]()]])),
-                    NativeDockPreferenceChange(key: "persistent-others", original: NativeDockRecovery.read("persistent-others"), applied: .encoding([Any]())),
-                    NativeDockPreferenceChange(key: "show-recents", original: NativeDockRecovery.read("show-recents"), applied: .encoding(false)),
-                    NativeDockPreferenceChange(key: "magnification", original: NativeDockRecovery.read("magnification"), applied: .encoding(false)),
-                    NativeDockPreferenceChange(key: "tilesize", original: NativeDockRecovery.read("tilesize"), applied: .encoding(shadow.tileSize)),
-                    NativeDockPreferenceChange(key: "orientation", original: NativeDockRecovery.read("orientation"), applied: .encoding(shadow.orientation))
-                ]
-            } else {
-                changes = try [
-                    NativeDockPreferenceChange(key: "autohide", original: NativeDockRecovery.read("autohide"),
-                                               applied: .encoding(true)),
-                    // 碰不出来靠各屏底边的鼠标移动拦截；延迟只作兜底。推边换屏要压满约一个延迟（实测 1 秒推 0.5 秒即换屏，
-                    // 2 秒要推约 2.6 秒，3600 秒推不动），启动时还要把它挪到应用栏所在屏，所以只设 1 秒。
-                    NativeDockPreferenceChange(key: "autohide-delay", original: NativeDockRecovery.read("autohide-delay"),
-                                               applied: .encoding(1.0))
-                ]
-                // 图标尺寸进入时不改，运行中按应用栏对齐（见 beginManaging）。
-                if !suppressNativeMinimization {
-                    let size = try NativeDockRecovery.read("tilesize")
-                    changes.append(NativeDockPreferenceChange(key: "tilesize", original: size, applied: size))
-                }
-            }
-            if suppressNativeMinimization, shadow == nil {
-                changes += try [
-                    NativeDockPreferenceChange(key: "mineffect", original: NativeDockRecovery.read("mineffect"), applied: .encoding("genie")),
-                    NativeDockPreferenceChange(key: "genie-speed", original: NativeDockRecovery.read("genie-speed"), applied: .encoding(0.001))
-                ]
-            }
-            let session = NativeDockRecoverySession(version: shadow != nil ? 3 : (suppressNativeMinimization ? 2 : 4), id: id, mainPID: getpid(), mainIdentity: identity,
+            let size = try NativeDockRecovery.read("tilesize")
+            let changes = try [
+                NativeDockPreferenceChange(key: "autohide", original: NativeDockRecovery.read("autohide"),
+                                           applied: .encoding(true)),
+                // 碰不出来靠各屏底边的鼠标移动拦截；延迟只作兜底。推边换屏要压满约一个延迟（实测 1 秒推 0.5 秒即换屏，
+                // 2 秒要推约 2.6 秒，3600 秒推不动），启动时还要把它挪到应用栏所在屏，所以只设 1 秒。
+                NativeDockPreferenceChange(key: "autohide-delay", original: NativeDockRecovery.read("autohide-delay"),
+                                           applied: .encoding(1.0)),
+                // 图标尺寸进入时不改，运行中按应用栏对齐（见 beginManaging）；最小化切为无长尾巴的 scale，自动隐藏滑出时长置 0，退出或崩溃时恢复原值。
+                NativeDockPreferenceChange(key: "autohide-time-modifier",
+                                           original: NativeDockRecovery.read("autohide-time-modifier"),
+                                           applied: .encoding(0.0)),
+                NativeDockPreferenceChange(key: "mineffect", original: NativeDockRecovery.read("mineffect"), applied: .encoding("scale")),
+                NativeDockPreferenceChange(key: "tilesize", original: size, applied: size)
+            ]
+            let session = NativeDockRecoverySession(version: 6, id: id, mainPID: getpid(), mainIdentity: identity,
                                                    userID: getuid(), createdAt: Date(), changes: changes,
                                                    phase: .prepared, attemptedKeys: [], restoredKeys: [], preservedKeys: [])
             try NativeDockRecovery.save(session, at: location.backup(id))
@@ -528,7 +643,6 @@ final class NativeDockCoordinator {
                 if !session.attemptedKeys.isEmpty { try NativeDockRecovery.restartCurrentUserDock() }
             }
             entered = true
-            self.shadow = shadow
         } catch {
             let originalError = error
             do { try restore() }
@@ -540,14 +654,12 @@ final class NativeDockCoordinator {
     }
 
     func restore() throws {
-        animationRecoveryTask?.cancel(); animationRecoveryTask = nil
         guard let sessionID else { return }
         _ = try NativeDockRecovery.withLock(at: location) {
             try NativeDockRecovery.restoreLocked(at: location, expectedID: sessionID)
         }
         self.sessionID = nil
         entered = false
-        shadow = nil
         // 子进程在看到 inactive 或新的 UUID 后自行退出，不安装常驻组件。
         watchdog = nil
     }
@@ -570,52 +682,13 @@ final class NativeDockCoordinator {
     /// 系统 Dock 恢复后就是用户最后选的大小，而不是进入时的旧值。
     func updateOriginal(_ key: String, to value: Any) throws {
         guard let sessionID else { return }
+        let original = try NativeDockPreferenceValue.encoding(value)
         try NativeDockRecovery.withLock(at: location) {
             let session = try NativeDockRecovery.load(location.state)
             guard session.id == sessionID, session.phase == .active, NativeDockRecovery.isManaged(key, in: session),
                   session.changes.contains(where: { $0.key == key }) else { return }
-            let original = try NativeDockPreferenceValue.encoding(value)
-            let changes = session.changes.map { $0.key == key ? NativeDockPreferenceChange(key: key, original: original, applied: $0.applied) : $0 }
-            try NativeDockRecovery.save(NativeDockRecoverySession(version: session.version, id: session.id, mainPID: session.mainPID,
-                                                                  mainIdentity: session.mainIdentity, userID: session.userID,
-                                                                  createdAt: session.createdAt, changes: changes, phase: session.phase,
-                                                                  attemptedKeys: session.attemptedKeys, restoredKeys: session.restoredKeys,
-                                                                  preservedKeys: session.preservedKeys, finishedAt: session.finishedAt),
-                                        at: location.state)
-        }
-    }
-
-    /// 屏幕捕获失效时立即归还原生动画；隐藏会话仍然有效，watchdog 仍能恢复其余字段。
-    func resumeNativeMinimizationAnimations() throws {
-        guard let sessionID else { return }
-        try NativeDockRecovery.withLock(at: location) {
-            var session = try NativeDockRecovery.load(location.state)
-            guard session.id == sessionID, session.phase == .active else { return }
-            try NativeDockRecovery.synchronize()
-            var changed = false
-            for change in session.changes where NativeDockRecovery.animationKeys.contains(change.key) {
-                guard session.attemptedKeys.contains(change.key), try NativeDockRecovery.read(change.key) == change.applied,
-                      change.original != change.applied else { continue }
-                try NativeDockRecovery.write(change.original, key: change.key)
-                try NativeDockRecovery.synchronize()
-                guard try NativeDockRecovery.read(change.key) == change.original else {
-                    throw NativeDockError.message("窗口捕获失效后无法恢复 \(change.key)，恢复备份仍然保留。")
-                }
-                if !session.restoredKeys.contains(change.key) { session.restoredKeys.append(change.key) }
-                changed = true
-                try NativeDockRecovery.save(session, at: location.state)
-            }
-            if changed {
-                // AXMiniaturized 回调可能先于 Dock 完成最小化事务；立即重启会让原窗口被意外重新展开。
-                // 先精确归还偏好，再等在途事务结束重载。退出时 restore 会取消此任务并自行重载。
-                animationRecoveryTask?.cancel()
-                animationRecoveryTask = Task { @MainActor [weak self] in
-                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                    guard let self, isActive, !Task.isCancelled else { return }
-                    do { try NativeDockRecovery.restartCurrentUserDock() }
-                    catch { NSLog("Dock 原生动画恢复重载失败：%@", error.localizedDescription) }
-                    animationRecoveryTask = nil
-                }
+            try NativeDockRecovery.replaceChange(key, in: session, at: location) {
+                NativeDockPreferenceChange(key: key, original: original, applied: $0.applied)
             }
         }
     }

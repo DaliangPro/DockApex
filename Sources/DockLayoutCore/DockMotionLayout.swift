@@ -6,6 +6,12 @@ struct DockMotionItem: Equatable, Sendable {
     var id: String
     var canMerge = true
     var separatorBefore = false
+    /// 占几格（1 格 = 一个图标位）。宽条目（小组件）长度为 span 个图标加中间的间距，厚度与图标相同；悬停时整块等比放大。
+    var span = 1
+
+    init(id: String, canMerge: Bool = true, separatorBefore: Bool = false, span: Int = 1) {
+        self.id = id; self.canMerge = canMerge; self.separatorBefore = separatorBefore; self.span = max(1, span)
+    }
 }
 
 /// 数值来自本机 macOS 27 原生 Dock（tilesize 37）的辅助功能几何与 2x 像素实测：
@@ -60,14 +66,42 @@ enum DockMotionLayout {
     }
 
     static func baseLength(items: [DockMotionItem], metrics: DockMotionMetrics) -> CGFloat {
-        CGFloat(items.count) * metrics.iconSize + CGFloat(max(0, items.count - 1)) * metrics.gap
+        let slots = items.reduce(0) { $0 + $1.span }
+        return CGFloat(slots) * metrics.iconSize + CGFloat(max(0, slots - 1)) * metrics.gap
             + CGFloat(items.filter(\.separatorBefore).count) * metrics.separatorGap + metrics.padding * 2
+    }
+
+    /// 这些条目排成一行、不超过 available 时图标最大能到多少。间距、分隔、两端留白都随图标等比变，总长与图标尺寸成正比。
+    static func largestFittingIconSize(items: [DockMotionItem], available: CGFloat) -> CGFloat {
+        let reference = DockMotionMetrics(iconSize: 37)
+        return available * reference.iconSize / max(1, baseLength(items: items, metrics: reference))
+    }
+
+    /// 拖分隔线调大小：往屏幕里拖变大、往屏幕边拖变小，指针走多少图标变多少。
+    static func resizedIconSize(from start: CGFloat, translation: CGPoint, position: DockPosition, limit: CGFloat) -> CGFloat {
+        let growth: CGFloat
+        switch position { case .bottom: growth = translation.y; case .left: growth = translation.x; case .right: growth = -translation.x }
+        return min(max(start + growth, 16), max(16, min(128, limit)))
+    }
+
+    /// 分隔线上可以按住拖动的范围：线两侧各让出一段，厚度与玻璃相同；不压到相邻图标上。
+    static func separatorHandle(_ separator: CGRect, background: CGRect, position: DockPosition, metrics: DockMotionMetrics) -> CGRect {
+        let reach = min(max(4, metrics.separatorGap * 0.35), metrics.separatorGap * 0.48)
+        return position == .bottom
+            ? CGRect(x: separator.midX - reach, y: background.minY, width: reach * 2, height: background.height)
+            : CGRect(x: background.minX, y: separator.midY - reach, width: background.width, height: reach * 2)
+    }
+
+    /// span 格条目沿栏方向的长度：span 个图标加中间 span − 1 个间距，与同样多的图标恰好等长，节奏不乱。
+    static func extent(span: Int, base: CGFloat, gap: CGFloat) -> CGFloat {
+        CGFloat(max(1, span)) * base + CGFloat(max(0, span - 1)) * gap
     }
 
     static func snapshot(items: [DockMotionItem], in bounds: CGRect, position: DockPosition,
                          metrics: DockMotionMetrics, pointer: CGPoint?, retainedSnapshot: DockMotionSnapshot? = nil,
                          draggedID: String? = nil,
-                         insertionGap: Int? = nil, preservedSizes: [String: CGFloat] = [:],
+                         insertionGap: Int? = nil, placeholderRegionAfter: Bool = false,
+                         preservedSizes: [String: CGFloat] = [:],
                          scrollOffset: CGFloat = 0) -> DockMotionSnapshot {
         // 展开来源保留实际呈现几何，键盘和无障碍打开不依赖鼠标位置。
         if let retainedSnapshot { return retainedSnapshot }
@@ -91,33 +125,44 @@ enum DockMotionLayout {
             if before == after { projectedRegions[placeholderIndex] = before ?? own }
             else if before == nil { projectedRegions[placeholderIndex] = after ?? own }
             else if after == nil { projectedRegions[placeholderIndex] = before ?? own }
+            else if placeholderRegionAfter, own == nil { projectedRegions[placeholderIndex] = after }
             else { projectedRegions[placeholderIndex] = own ?? before }
         }
         let extraGaps: [CGFloat] = projectedRegions.indices.map { index in
             index > 0 && projectedRegions[index] != projectedRegions[index - 1] ? metrics.separatorGap : 0
         }
-        let restingLength = CGFloat(order.count) * base + CGFloat(max(0, order.count - 1)) * metrics.gap + extraGaps.reduce(0, +)
+        // 占位（拖动中的空位）与被拖条目同宽；外部拖入的空位为 1 格。
+        let spans: [String: Int] = Dictionary(items.map { ($0.id, $0.span) }, uniquingKeysWith: { first, _ in first })
+        let placeholderSpan = draggedID.flatMap { spans[$0] } ?? 1
+        let orderSpans = order.map { $0.flatMap { spans[$0] } ?? placeholderSpan }
+        let restingExtents = orderSpans.map { extent(span: $0, base: base, gap: metrics.gap) }
+        let restingLength = restingExtents.reduce(0, +) + CGFloat(max(0, order.count - 1)) * metrics.gap + extraGaps.reduce(0, +)
         var cursor = (axisLength - restingLength) / 2 - scrollOffset
         var restingCenters: [CGFloat] = []
         for index in order.indices {
             cursor += extraGaps[index]
-            restingCenters.append(cursor + base / 2)
-            cursor += base + metrics.gap
+            restingCenters.append(cursor + restingExtents[index] / 2)
+            cursor += restingExtents[index] + metrics.gap
         }
         let pointerAxis = pointer.map { position == .bottom ? $0.x : bounds.height - $0.y }
         // 原生实测（tilesize 37、largesize 62，指针在图标中心）：62 / 58.6 / 49.5 / 38.6 / 37，
         // 符合 cos(π/2 · d / R)、R ≈ 3.05 个节距。
         let influence = (base + metrics.gap) * 3.05
-        let sizes = restingCenters.enumerated().map { index, center -> CGFloat in
-            // 拖动期间保留抓取时的尺寸，图标不会因开始拖动而整排缩回。
+        // 每个条目的厚度（图标尺寸）。宽条目当作一排图标：指针落在它的首尾两个图标中心之间都算正对，
+        // 厚度与图标同样按距离放大，长度随厚度等比变化。
+        let thicknesses = restingCenters.enumerated().map { index, center -> CGFloat in
+            // 拖动期间保留抓取时的尺寸，图标不会因开始拖动而整排缩回（记的是沿栏方向的长度）。
             if let id = order[index] ?? draggedID, let size = preservedSizes[id], size.isFinite {
-                return min(maximum, max(12, size))
+                let icon = orderSpans[index] > 1 ? size * base / restingExtents[index] : size
+                return min(maximum, max(12, icon))
             }
             guard metrics.magnification, draggedID == nil, let pointerAxis else { return base }
-            let distance = min(1, abs(pointerAxis - center) / influence)
+            let reach = (restingExtents[index] - base) / 2
+            let distance = min(1, max(0, abs(pointerAxis - center) - reach) / influence)
             let weight = cos(distance * .pi / 2)
             return base + (maximum - base) * weight
         }
+        let sizes = thicknesses.indices.map { orderSpans[$0] > 1 ? restingExtents[$0] * thicknesses[$0] / base : thicknesses[$0] }
         let total = sizes.reduce(0, +) + CGFloat(max(0, order.count - 1)) * metrics.gap + extraGaps.reduce(0, +)
         cursor = (axisLength - total) / 2 - scrollOffset
         var frames: [String: CGRect] = [:]
@@ -136,11 +181,13 @@ enum DockMotionLayout {
             }
             cursor += extra
             let size = sizes[index]
+            // 宽条目沿栏方向长 size、厚度为它此刻的图标尺寸；普通图标是 size 见方。
+            let thickness = thicknesses[index]
             let rect: CGRect
             switch position {
-            case .bottom: rect = CGRect(x: cursor, y: metrics.edgeInset, width: size, height: size)
-            case .left: rect = CGRect(x: metrics.edgeInset, y: bounds.height - cursor - size, width: size, height: size)
-            case .right: rect = CGRect(x: bounds.width - metrics.edgeInset - size, y: bounds.height - cursor - size, width: size, height: size)
+            case .bottom: rect = CGRect(x: cursor, y: metrics.edgeInset, width: size, height: thickness)
+            case .left: rect = CGRect(x: metrics.edgeInset, y: bounds.height - cursor - size, width: thickness, height: size)
+            case .right: rect = CGRect(x: bounds.width - metrics.edgeInset - thickness, y: bounds.height - cursor - size, width: thickness, height: size)
             }
             union = union.union(rect)
             if let id = order[index] { frames[id] = rect } else { placeholder = rect }

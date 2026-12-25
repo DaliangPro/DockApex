@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -80,7 +81,8 @@ protocol DockSystemRegionAccess: AnyObject {
 }
 
 /// 仅使用本进程自己的普通 SkyLight 连接；不申请 universal owner 或操纵 Dock 连接。
-final class DockSystemRegionAPI: DockSystemRegionAccess {
+/// 只有创建后不变的函数指针和连接号，可以在后台线程读。
+final class DockSystemRegionAPI: DockSystemRegionAccess, @unchecked Sendable {
     typealias Connection = @convention(c) () -> Int32
     typealias Getter = @convention(c) (Int32, UnsafeMutablePointer<CGRect>, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> Int32
     typealias Setter = @convention(c) (Int32, CGRect, Int32, Int32) -> Int32
@@ -199,7 +201,8 @@ enum DockSystemRegionRecovery {
         try save(session, location)
     }
     @discardableResult
-    static func restoreLocked(_ location: Location, expectedID: UUID, api: any DockSystemRegionAccess) throws -> Bool {
+    static func restoreLocked(_ location: Location, expectedID: UUID, api: any DockSystemRegionAccess,
+                              restoreTilingHelpers: Bool = true) throws -> Bool {
         var session = try load(location)
         guard session.id == expectedID, session.phase != .inactive else { return false }
         let current = try api.read()
@@ -212,8 +215,12 @@ enum DockSystemRegionRecovery {
                 restored = true
             }
         }
+        let restoredHelpers = restoreTilingHelpers ? TilingHelperGapRecovery.restoreLocked(at: location) : []
         session.phase = .inactive; session.pending = nil; session.updatedAt = Date(); session.restored = restored
         try save(session, location)
+        if !restoredHelpers.isEmpty {
+            TilingHelperGapRecovery.relaunchRunningHelpers(bundleIdentifiers: restoredHelpers)
+        }
         return restored
     }
 
@@ -246,5 +253,258 @@ enum DockSystemRegionRecovery {
             guard session.id == expectedID, session.owner == owner else { return }
             try restoreLocked(location, expectedID: expectedID, api: api)
         }
+    }
+}
+
+/// Rectangle / Hookshot 在检测到系统 Dock 开启自动隐藏时会主动丢弃 macOS 的 visibleFrame 底部/侧边留白，
+/// 改为仅读取自身的 screenEdgeGap* 偏好。此处在预留区同一恢复锁下同步边缘留白，并在退出或崩溃时条件还原用户原值。
+struct TilingHelperDomainState: Codable, Equatable, Sendable {
+    var originalBottom: Double?
+    var originalLeft: Double?
+    var originalRight: Double?
+    var originalMainScreenOnly: Bool?
+    var appliedBottom: Double?
+    var appliedLeft: Double?
+    var appliedRight: Double?
+    var appliedMainScreenOnly: Bool?
+}
+
+struct TilingHelperGapSession: Codable, Equatable, Sendable {
+    var version = 1
+    var owner: DockSystemRegionOwner
+    var active: Bool
+    var domains: [String: TilingHelperDomainState]
+    var appliedAt: Date
+}
+
+enum TilingHelperGapRecovery {
+    static let managedDomains: Set<String> = ["com.knollsoft.Rectangle", "com.knollsoft.Hookshot"]
+    private static let keyBottom = "screenEdgeGapBottom"
+    private static let keyLeft = "screenEdgeGapLeft"
+    private static let keyRight = "screenEdgeGapRight"
+    private static let keyMainOnly = "screenEdgeGapsOnMainScreenOnly"
+
+    struct SyncOutcome: Sendable {
+        var changedDomains: Set<String>
+        var appliedAt: Date?
+    }
+
+    private static func stateURL(at location: DockSystemRegionRecovery.Location) -> URL {
+        location.directory.appendingPathComponent("tiling-helpers.plist")
+    }
+
+    static func loadLocked(at location: DockSystemRegionRecovery.Location) -> TilingHelperGapSession? {
+        let url = stateURL(at: location)
+        guard let data = try? Data(contentsOf: url),
+              let session = try? PropertyListDecoder().decode(TilingHelperGapSession.self, from: data),
+              session.version == 1 else { return nil }
+        return session
+    }
+
+    private static func saveLocked(_ session: TilingHelperGapSession, at location: DockSystemRegionRecovery.Location) {
+        let url = stateURL(at: location)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        guard let data = try? encoder.encode(session) else { return }
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// 启动时清理上次异常退出遗留但尚未被守护进程回收的分屏边缘留白。
+    static func recoverOrphanedSessionIfNeeded(dataDirectory: URL) {
+        let location = DockSystemRegionRecovery.Location(dataDirectory: dataDirectory)
+        guard FileManager.default.fileExists(atPath: stateURL(at: location).path) else { return }
+        var restored = Set<String>()
+        try? DockSystemRegionRecovery.withLock(at: location) {
+            guard let session = loadLocked(at: location), session.active, !session.owner.isAlive else { return }
+            restored = restoreLocked(at: location)
+        }
+        if !restored.isEmpty {
+            relaunchRunningHelpers(bundleIdentifiers: restored)
+        }
+    }
+
+    /// 调用方须持有 DockSystemRegionRecovery.withLock。
+    static func syncLocked(edge: DockSystemRegionEdge?, thickness: Double, mainScreenOnly: Bool,
+                           owner: DockSystemRegionOwner, runningDomains: Set<String>,
+                           at location: DockSystemRegionRecovery.Location) -> SyncOutcome {
+        let targets = runningDomains.intersection(managedDomains)
+        guard let edge, thickness > 0.5, !targets.isEmpty else {
+            let restored = restoreLocked(at: location)
+            return SyncOutcome(changedDomains: restored, appliedAt: nil)
+        }
+        let existing = loadLocked(at: location)
+        var changed = Set<String>()
+        var nextDomains: [String: TilingHelperDomainState] = [:]
+
+        if let existing, existing.active {
+            for (domain, previous) in existing.domains where !targets.contains(domain) {
+                if restoreDomain(domain, state: previous) { changed.insert(domain) }
+            }
+        }
+
+        for domain in targets {
+            CFPreferencesAppSynchronize(domain as CFString)
+            let curBottom = readDouble(keyBottom, domain: domain)
+            let curLeft = readDouble(keyLeft, domain: domain)
+            let curRight = readDouble(keyRight, domain: domain)
+            let curMainOnly = readBool(keyMainOnly, domain: domain)
+
+            let origBottom: Double?
+            let origLeft: Double?
+            let origRight: Double?
+            let origMainOnly: Bool?
+            if let existing, existing.active, let prev = existing.domains[domain] {
+                origBottom = sameDouble(curBottom, prev.appliedBottom) ? prev.originalBottom : curBottom
+                origLeft = sameDouble(curLeft, prev.appliedLeft) ? prev.originalLeft : curLeft
+                origRight = sameDouble(curRight, prev.appliedRight) ? prev.originalRight : curRight
+                origMainOnly = (curMainOnly == prev.appliedMainScreenOnly) ? prev.originalMainScreenOnly : curMainOnly
+            } else {
+                origBottom = curBottom
+                origLeft = curLeft
+                origRight = curRight
+                origMainOnly = curMainOnly
+            }
+
+            let rounded = thickness.rounded()
+            let wantBottom: Double? = edge == .bottom ? ((origBottom ?? 0) + rounded) : origBottom
+            let wantLeft: Double? = edge == .left ? ((origLeft ?? 0) + rounded) : origLeft
+            let wantRight: Double? = edge == .right ? ((origRight ?? 0) + rounded) : origRight
+            let wantMainOnly: Bool? = mainScreenOnly ? true : (origMainOnly == true ? false : origMainOnly)
+
+            let domainChanged = !sameDouble(curBottom, wantBottom)
+                || !sameDouble(curLeft, wantLeft)
+                || !sameDouble(curRight, wantRight)
+                || curMainOnly != wantMainOnly
+
+            if domainChanged {
+                writeDouble(wantBottom, key: keyBottom, domain: domain)
+                writeDouble(wantLeft, key: keyLeft, domain: domain)
+                writeDouble(wantRight, key: keyRight, domain: domain)
+                writeBool(wantMainOnly, key: keyMainOnly, domain: domain)
+                CFPreferencesAppSynchronize(domain as CFString)
+                changed.insert(domain)
+            }
+
+            nextDomains[domain] = TilingHelperDomainState(
+                originalBottom: origBottom, originalLeft: origLeft, originalRight: origRight, originalMainScreenOnly: origMainOnly,
+                appliedBottom: wantBottom, appliedLeft: wantLeft, appliedRight: wantRight, appliedMainScreenOnly: wantMainOnly
+            )
+        }
+
+        let appliedAt: Date
+        if !changed.isEmpty || existing?.active != true {
+            appliedAt = Date()
+        } else {
+            appliedAt = existing?.appliedAt ?? Date()
+        }
+        let session = TilingHelperGapSession(owner: owner, active: !nextDomains.isEmpty, domains: nextDomains, appliedAt: appliedAt)
+        saveLocked(session, at: location)
+        return SyncOutcome(changedDomains: changed, appliedAt: appliedAt)
+    }
+
+    /// 调用方须持有 DockSystemRegionRecovery.withLock。仅当偏好仍等于本会话写入值时才还原用户原值。
+    @discardableResult
+    static func restoreLocked(at location: DockSystemRegionRecovery.Location) -> Set<String> {
+        guard var session = loadLocked(at: location), session.active else { return [] }
+        var restored = Set<String>()
+        for (domain, state) in session.domains {
+            if restoreDomain(domain, state: state) {
+                restored.insert(domain)
+            }
+        }
+        session.active = false
+        session.domains = [:]
+        session.appliedAt = Date()
+        saveLocked(session, at: location)
+        return restored
+    }
+
+    private static func restoreDomain(_ domain: String, state: TilingHelperDomainState) -> Bool {
+        CFPreferencesAppSynchronize(domain as CFString)
+        let curBottom = readDouble(keyBottom, domain: domain)
+        let curLeft = readDouble(keyLeft, domain: domain)
+        let curRight = readDouble(keyRight, domain: domain)
+        let curMainOnly = readBool(keyMainOnly, domain: domain)
+        var wrote = false
+        if sameDouble(curBottom, state.appliedBottom), !sameDouble(curBottom, state.originalBottom) {
+            writeDouble(state.originalBottom, key: keyBottom, domain: domain); wrote = true
+        }
+        if sameDouble(curLeft, state.appliedLeft), !sameDouble(curLeft, state.originalLeft) {
+            writeDouble(state.originalLeft, key: keyLeft, domain: domain); wrote = true
+        }
+        if sameDouble(curRight, state.appliedRight), !sameDouble(curRight, state.originalRight) {
+            writeDouble(state.originalRight, key: keyRight, domain: domain); wrote = true
+        }
+        if curMainOnly == state.appliedMainScreenOnly, curMainOnly != state.originalMainScreenOnly {
+            writeBool(state.originalMainScreenOnly, key: keyMainOnly, domain: domain); wrote = true
+        }
+        if wrote { CFPreferencesAppSynchronize(domain as CFString) }
+        return wrote
+    }
+
+    /// 退出或守护进程恢复后无感重启后台分屏工具，使其立即重新加载已还原的 0 点留白。
+    static func relaunchRunningHelpers(bundleIdentifiers: Set<String>) {
+        for bid in bundleIdentifiers {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+            where app.activationPolicy != .regular && !app.isTerminated {
+                relaunch(app)
+            }
+        }
+    }
+
+    /// 等旧进程退出（1.6 秒还没退就发 TERM），再等 1.2 秒让 LaunchServices 注销它（太快重开会报 -600），然后重开，
+    /// 没起来最多试 3 次。参数：旧进程号、应用包路径；最后仍没起来时以非 0 退出。
+    static let relaunchScript = """
+        i=0; while [ $i -lt 40 ] && /bin/kill -0 "$1" 2>/dev/null; do /bin/sleep 0.04; i=$((i+1)); done
+        /bin/kill -0 "$1" 2>/dev/null && /bin/kill -TERM "$1" 2>/dev/null
+        /bin/sleep 1.2
+        n=0; while [ $n -lt 3 ]; do
+          /usr/bin/pgrep -f "$2/Contents/MacOS/" >/dev/null 2>&1 && exit 0
+          /usr/bin/open -g -j "$2"; /bin/sleep 1; n=$((n+1))
+        done
+        /usr/bin/pgrep -f "$2/Contents/MacOS/" >/dev/null 2>&1
+        """
+
+    /// 退出并重开一个后台工具。重开由独立子进程负责，而且先派出它、再让工具退出：
+    /// 之后任务被取消、本应用退出或崩溃，工具都会被重新打开。子进程派不出去就不动工具，返回 false。
+    @discardableResult
+    static func relaunch(_ app: NSRunningApplication, completion: (@Sendable (Bool) -> Void)? = nil) -> Bool {
+        guard let url = app.bundleURL else { return false }
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = ["-c", relaunchScript, "dockapex-helper-relaunch", String(app.processIdentifier), url.path]
+        launcher.standardInput = FileHandle.nullDevice
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
+        if let completion { launcher.terminationHandler = { completion($0.terminationStatus == 0) } }
+        do { try launcher.run() } catch { return false }
+        _ = app.terminate()
+        return true
+    }
+
+    private static func sameDouble(_ lhs: Double?, _ rhs: Double?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case let (a?, b?): return abs(a - b) < 0.5
+        default: return false
+        }
+    }
+
+    private static func readDouble(_ key: String, domain: String) -> Double? {
+        (CFPreferencesCopyAppValue(key as CFString, domain as CFString) as? NSNumber)?.doubleValue
+    }
+
+    private static func readBool(_ key: String, domain: String) -> Bool? {
+        (CFPreferencesCopyAppValue(key as CFString, domain as CFString) as? NSNumber)?.boolValue
+    }
+
+    private static func writeDouble(_ value: Double?, key: String, domain: String) {
+        CFPreferencesSetAppValue(key as CFString, value.map { NSNumber(value: $0) }, domain as CFString)
+    }
+
+    private static func writeBool(_ value: Bool?, key: String, domain: String) {
+        let cfBool: CFBoolean? = value.map { $0 ? kCFBooleanTrue : kCFBooleanFalse }
+        CFPreferencesSetAppValue(key as CFString, cfBool, domain as CFString)
     }
 }

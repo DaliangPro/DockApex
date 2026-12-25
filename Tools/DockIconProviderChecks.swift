@@ -7,6 +7,8 @@ import CryptoKit
 struct DockIconProviderChecks {
     static func main() throws {
         _ = NSApplication.shared
+        // 固定从浅色开始，系统开着深色时结果也一样。
+        NSApp.appearance = NSAppearance(named: .aqua)
         let provider = DockIconProvider()
         let paths = ["/System/Library/CoreServices/Finder.app", "/System/Applications/Notes.app",
                      "/Applications/Tabbit.app", "/Applications/WeChat.app", NSHomeDirectory() + "/Applications/WeChat-Second.app"]

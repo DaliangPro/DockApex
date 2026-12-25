@@ -27,6 +27,28 @@ private let motionBounds = CGRect(x: 0, y: 0, width: 700, height: 90)
     #expect(projected.orderedIDs == ["app:1", "app:2", "app:3", "app:4", "app:5", "app:6"])
 }
 
+@Test func `最小化预腾位在分隔线右侧打开空位且与真实入栏位置一致`() throws {
+    let beforeItems = [
+        DockMotionItem(id: "app:0"),
+        DockMotionItem(id: "system:trash", canMerge: false, separatorBefore: true)
+    ]
+    let anticipated = DockMotionLayout.snapshot(items: beforeItems, in: motionBounds, position: .bottom,
+                                                metrics: .init(), pointer: nil, insertionGap: 1, placeholderRegionAfter: true)
+    let afterItems = [
+        DockMotionItem(id: "app:0"),
+        DockMotionItem(id: "system:window:1", canMerge: false, separatorBefore: true),
+        DockMotionItem(id: "system:trash", canMerge: false)
+    ]
+    let landed = DockMotionLayout.snapshot(items: afterItems, in: motionBounds, position: .bottom,
+                                           metrics: .init(), pointer: nil)
+    let slot = try #require(anticipated.placeholder)
+    let windowRect = try #require(landed.frames["system:window:1"])
+    let anticipatedTrash = try #require(anticipated.frames["system:trash"])
+    let landedTrash = try #require(landed.frames["system:trash"])
+    #expect(abs(slot.minX - windowRect.minX) < 0.001)
+    #expect(abs(anticipatedTrash.minX - landedTrash.minX) < 0.001)
+}
+
 @Test func `拖到目标中央立即可以合并并且离开立即解除`() {
     var intent = DockMergeIntent()
     intent.update(target: "b", point: CGPoint(x: 50, y: 20), time: 10)
@@ -239,4 +261,97 @@ private let motionBounds = CGRect(x: 0, y: 0, width: 700, height: 90)
     // 让出一格后 b、c 右移，栏变宽。
     #expect(opened.frames["b"]!.minX > resting.frames["b"]!.minX)
     #expect(opened.background.width > resting.background.width)
+}
+
+@Test func `宽条目与同格数图标等长且厚度不变`() throws {
+    let wideItems = [DockMotionItem(id: "app:0"), DockMotionItem(id: "module:a", canMerge: false, span: 4), DockMotionItem(id: "app:1")]
+    let iconItems = [DockMotionItem(id: "app:0")] + (0..<4).map { DockMotionItem(id: "slot:\($0)") } + [DockMotionItem(id: "app:1")]
+    let metrics = DockMotionMetrics()
+    #expect(abs(DockMotionLayout.baseLength(items: wideItems, metrics: metrics) - DockMotionLayout.baseLength(items: iconItems, metrics: metrics)) < 0.001)
+    let wide = DockMotionLayout.snapshot(items: wideItems, in: motionBounds, position: .bottom, metrics: metrics, pointer: nil)
+    let icons = DockMotionLayout.snapshot(items: iconItems, in: motionBounds, position: .bottom, metrics: metrics, pointer: nil)
+    let module = try #require(wide.frames["module:a"])
+    #expect(abs(module.width - (4 * 37 + 3 * 2)) < 0.001)
+    #expect(abs(module.height - 37) < 0.001)
+    #expect(abs(module.minX - (try #require(icons.frames["slot:0"])).minX) < 0.001)
+    #expect(abs(module.maxX - (try #require(icons.frames["slot:3"])).maxX) < 0.001)
+    #expect(wide.frames["app:1"] == icons.frames["app:1"])
+    #expect(wide.background == icons.background)
+}
+
+@Test func `宽条目随悬停等比放大且不与邻居重叠`() throws {
+    let items = [DockMotionItem(id: "app:0"), DockMotionItem(id: "app:1"), DockMotionItem(id: "module:a", canMerge: false, span: 2),
+                 DockMotionItem(id: "app:2")]
+    let metrics = DockMotionMetrics()
+    let resting = DockMotionLayout.snapshot(items: items, in: motionBounds, position: .bottom, metrics: metrics, pointer: nil)
+    let module = try #require(resting.frames["module:a"])
+    // 指针在宽条目上任何位置（这里取靠左的第一格中心）：条目放到最大，长宽比不变。
+    let pointer = CGPoint(x: module.minX + 37 / 2, y: module.midY)
+    let enlarged = DockMotionLayout.snapshot(items: items, in: motionBounds, position: .bottom, metrics: metrics, pointer: pointer)
+    let moved = try #require(enlarged.frames["module:a"])
+    #expect(abs(moved.height - metrics.maximumIconSize) < 0.001)
+    #expect(abs(moved.width / moved.height - module.width / module.height) < 0.001)
+    #expect(try #require(enlarged.frames["app:1"]).width > 40)
+    let rects = items.compactMap { enlarged.frames[$0.id] }
+    for pair in zip(rects, rects.dropFirst()) { #expect(pair.0.maxX < pair.1.minX) }
+    // 指针在旁边图标上：宽条目按到它最近一格的距离放大，比最大小、比静止大。
+    let neighbour = try #require(resting.frames["app:2"])
+    let near = DockMotionLayout.snapshot(items: items, in: motionBounds, position: .bottom, metrics: metrics,
+                                         pointer: CGPoint(x: neighbour.midX, y: neighbour.midY))
+    let partial = try #require(near.frames["module:a"]).height
+    #expect(partial > 37 && partial < metrics.maximumIconSize)
+}
+
+@Test func `拖动宽条目时空位与它同宽`() throws {
+    let items = [DockMotionItem(id: "app:0"), DockMotionItem(id: "module:a", canMerge: false, span: 4), DockMotionItem(id: "app:1")]
+    let dragging = DockMotionLayout.snapshot(items: items, in: motionBounds, position: .bottom, metrics: .init(), pointer: nil,
+                                             draggedID: "module:a", insertionGap: 3)
+    let slot = try #require(dragging.placeholder)
+    #expect(abs(slot.width - (4 * 37 + 3 * 2)) < 0.001)
+    #expect(abs(slot.height - 37) < 0.001)
+    let external = DockMotionLayout.snapshot(items: items, in: motionBounds, position: .bottom, metrics: .init(), pointer: nil,
+                                             draggedID: nil, insertionGap: 0)
+    #expect(abs(try #require(external.placeholder).width - 37) < 0.001)
+}
+
+@Test func `竖排时宽条目沿竖向延伸且厚度为图标尺寸`() throws {
+    let items = [DockMotionItem(id: "app:0"), DockMotionItem(id: "module:a", canMerge: false, span: 2)]
+    let bounds = CGRect(x: 0, y: 0, width: 90, height: 700)
+    let snapshot = DockMotionLayout.snapshot(items: items, in: bounds, position: .left, metrics: .init(), pointer: nil)
+    let module = try #require(snapshot.frames["module:a"])
+    #expect(abs(module.width - 37) < 0.001)
+    #expect(abs(module.height - (2 * 37 + 2)) < 0.001)
+    #expect(module.maxY < (try #require(snapshot.frames["app:0"])).minY)
+}
+
+@Test func `拖分隔线往屏幕里变大往屏幕边变小且有上下限`() {
+    func size(_ x: CGFloat, _ y: CGFloat, _ position: DockPosition, limit: CGFloat = 90) -> CGFloat {
+        DockMotionLayout.resizedIconSize(from: 37, translation: CGPoint(x: x, y: y), position: position, limit: limit)
+    }
+    #expect(size(300, 10, .bottom) == 47)
+    #expect(size(0, -10, .bottom) == 27)
+    #expect(size(10, 300, .left) == 47)
+    #expect(size(-10, 300, .right) == 47)
+    #expect(size(0, 500, .bottom) == 90)
+    #expect(size(0, 500, .bottom, limit: 400) == 128)
+    #expect(size(0, -500, .bottom) == 16)
+}
+
+@Test func `最大图标尺寸正好让整条栏放满可用长度`() {
+    let items = [DockMotionItem(id: "a"), DockMotionItem(id: "w", separatorBefore: true, span: 4), DockMotionItem(id: "b", separatorBefore: true)]
+    let largest = DockMotionLayout.largestFittingIconSize(items: items, available: 600)
+    #expect(abs(DockMotionLayout.baseLength(items: items, metrics: DockMotionMetrics(iconSize: largest)) - 600) < 0.001)
+}
+
+@Test(arguments: [16, 24, 37, 64, 128] as [CGFloat]) func `分隔线的拖动范围不压到两边图标`(size: CGFloat) {
+    let metrics = DockMotionMetrics(iconSize: size, maximumIconSize: size, magnification: false)
+    let items = [DockMotionItem(id: "a"), DockMotionItem(id: "b", separatorBefore: true)]
+    for position in [DockPosition.bottom, .left, .right] {
+        let bounds = position == .bottom ? CGRect(x: 0, y: 0, width: 800, height: 160) : CGRect(x: 0, y: 0, width: 160, height: 800)
+        let snapshot = DockMotionLayout.snapshot(items: items, in: bounds, position: position, metrics: metrics, pointer: nil)
+        let handle = DockMotionLayout.separatorHandle(snapshot.separators[0], background: snapshot.background, position: position, metrics: metrics)
+        #expect(handle.contains(CGPoint(x: snapshot.separators[0].midX, y: snapshot.separators[0].midY)))
+        #expect(snapshot.frames.values.allSatisfy { !$0.intersects(handle) })
+        #expect(min(handle.width, handle.height) >= 7)
+    }
 }
