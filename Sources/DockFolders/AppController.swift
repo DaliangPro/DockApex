@@ -1626,7 +1626,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 已登记真实区域的屏幕仍需照顾缓存未刷新的旧应用；几何规则跳过已避让的窗口。
     private func updateCompatibleWorkArea() {
         let areas = bar.visibleDockAreas
-        workArea.update(areas)
+        let resting = bar.restingDockAreas
+        workArea.update(resting, pausedDisplays: Set(resting.map(\.displayUUID)).subtracting(areas.map(\.displayUUID)))
         floatingAvoidance.update(
             zones: DockWorkAreaService.zones(for: areas),
             allScreenFrames: NSScreen.screens.map(\.frame),

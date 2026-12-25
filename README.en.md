@@ -61,7 +61,7 @@ Right-click an empty part of the bar and choose Add Widget (添加小组件), or
 | **Device batteries** | What's left in your headphones, mouse and keyboard | One row per device; left, right and case for headphones |
 | **File shelf** | Drop files here to keep them handy | Drag out, AirDrop, zip or move; new screenshots and downloads arrive on their own |
 | **Shortcuts** | One, two or four buttons that run your shortcuts | Runs right away; icons and colors can be changed |
-| **Quick controls** | Keep awake, dark mode, desktop icons, lock screen | Adds Night Shift, the screen saver and how long to stay awake |
+| **Quick controls** | Whether keep awake, dark mode and desktop icons are on | Switch them, lock the screen, Night Shift, the screen saver, how long to stay awake |
 | **Sound** | Scroll over it to change the volume | Switch output and input devices, mute |
 | **Weather** | Temperature, conditions, high and low | The next hours and days; up to 6 cities, swipe between them |
 | **External disks** | Appears only while a disk is connected | Free space and eject, and which app is in the way when a disk won't eject |

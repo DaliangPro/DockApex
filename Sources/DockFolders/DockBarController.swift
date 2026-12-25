@@ -2521,6 +2521,7 @@ final class DockMotionIcon: NSView {
     private var iconBitmap: CGImage?
     private var pressedBitmap: CGImage?
     private var liveLayer: CALayer?
+    private var liveSource: PondSource?
     private var rasterizedIcon: NSImage?
     /// iconBitmap 是按哪个外观键画的（DockIconProvider.appearanceKey）。
     private var rasterizedAppearance: String?
@@ -2559,9 +2560,10 @@ final class DockMotionIcon: NSView {
     func update(_ item: DockDisplayItem) {
         let badgeChanged = self.item.badge != item.badge
         self.item = item
-        if liveLayer !== item.liveLayer {
+        if liveSource !== item.liveSource {
             liveLayer?.removeFromSuperlayer()
-            liveLayer = item.liveLayer
+            liveSource = item.liveSource
+            liveLayer = liveSource?.makeLayer()
             // 放在本视图内容之上、角标等子视图之下。
             if let liveLayer { layer?.insertSublayer(liveLayer, at: 0) }
             needsLayout = true

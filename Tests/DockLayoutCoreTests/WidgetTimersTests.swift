@@ -77,13 +77,6 @@ private func after(_ seconds: TimeInterval) -> Date { start.addingTimeInterval(s
     #expect(!WidgetClockText.dial(zone: try zone("America/New_York"), at: now).isDay)
 }
 
-@Test func `快速控制按点的位置分到四个圆钮`() {
-    #expect([(0.2, 0.8), (0.8, 0.8), (0.2, 0.2), (0.8, 0.2)].map { QuickTileGeometry.slot(at: CGPoint(x: $0.0, y: $0.1), wide: false) } == [0, 1, 2, 3])
-    #expect([0.1, 0.3, 0.6, 0.9].map { QuickTileGeometry.slot(at: CGPoint(x: $0, y: 0.1), wide: true) } == [0, 1, 2, 3])
-    #expect(QuickTileGeometry.slot(at: CGPoint(x: -0.2, y: 1.3), wide: true) == 0)
-    #expect(QuickTileGeometry.slot(at: CGPoint(x: 1.4, y: -1), wide: false) == 3)
-}
-
 @Test func `往上推变响不管自然滚动开没开`() {
     #expect(VolumeScroll.step(deltaY: 1, precise: false, inverted: false) == 0.02)
     #expect(VolumeScroll.step(deltaY: -1, precise: false, inverted: true) == 0.02)

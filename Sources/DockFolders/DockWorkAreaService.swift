@@ -49,6 +49,16 @@ private struct DockWorkAreaRequest: Sendable {
     var lastStationaryClickPoint: CGPoint = .zero
     /// 启动后的前几轮：扫全部符合条件的进程，老窗口第一眼即可让位，不等第二轮稳定确认。
     var fullScan = false
+    /// 正在显示全屏的屏：桌面上的窗口此刻看不见，既不放回原尺寸也不另外让位，切回来时仍是让好的样子。
+    var pausedDisplays: Set<String> = []
+    /// 刚从全屏切回：这一轮扫全部进程，期间没让过位的窗口一次收完，不逐个轮换。
+    var sweepsAll = false
+
+    var activeZones: [DockWorkAreaZone] { zones.filter { !pausedDisplays.contains($0.displayUUID) } }
+    func isPaused(_ frame: CGRect) -> Bool {
+        guard !pausedDisplays.isEmpty, let zone = DockWorkAreaGeometry.zone(containing: frame, zones: zones) else { return false }
+        return pausedDisplays.contains(zone.displayUUID)
+    }
 }
 
 struct DockWorkAreaEvent: Sendable {
@@ -124,7 +134,8 @@ private actor DockWorkAreaReader {
         guard counts.hasAccessibilityPermission, lease.isValid, !Task.isCancelled else { return report() }
         let started = ProcessInfo.processInfo.systemUptime
         let deadline = started + 1.0
-        let visible = visibleWindowFrames(primaryHeight: request.primaryHeight, zones: request.zones)
+        let zones = request.activeZones
+        let visible = visibleWindowFrames(for: request)
         let pools = backgroundPools(for: request, visibleFrames: visible)
         let priorityPIDs = Set(request.priorityProcesses.map(\.pid))
         let monitored = Set([request.front?.pid, pools.first(where: { !$0.isEmpty })?.first?.pid].compactMap { $0 }).union(priorityPIDs)
@@ -137,6 +148,7 @@ private actor DockWorkAreaReader {
             guard permitted(lease, deadline: deadline) else { return report() }
             guard var record = records[key] else { continue }
             guard record.process.isValid else { records[key] = nil; candidates[key] = nil; continue }
+            guard !request.isPaused(record.lastApplied) else { continue }
             guard record.revision != request.revision || monitored.contains(record.process.pid) else { continue }
             guard let current = state(of: record.window, primaryHeight: request.primaryHeight) else { continue }
             // 原生全屏、最小化和模态状态不会被本工具退出或切屏时强行调整。
@@ -172,7 +184,7 @@ private actor DockWorkAreaReader {
                                 note(record.process.pid, "再次缩放，还原到放大前的尺寸")
                                 records[key] = nil; candidates[key] = nil
                                 continue
-                            } else if let fallback = unzoomFallbackFrame(for: record.original, zones: request.zones) {
+                            } else if let fallback = unzoomFallbackFrame(for: record.original, zones: zones) {
                                 guard let applied = write(fallback, to: record.window, expected: current.frame, process: record.process,
                                                           primaryHeight: request.primaryHeight, lease: lease, deadline: deadline) else { continue }
                                 counts.restorationCount += 1
@@ -183,7 +195,7 @@ private actor DockWorkAreaReader {
                             }
                         }
                     }
-                } else if let nextTiled = DockWorkAreaGeometry.adjustedFrame(current.frame, zones: request.zones, allowIntruding: false),
+                } else if let nextTiled = DockWorkAreaGeometry.adjustedFrame(current.frame, zones: zones, allowIntruding: false),
                           nextTiled.isTiled {
                     // 已接管窗口直接切换到了新的铺满/左右半屏/四分屏几何：无需等 120ms 过渡，当轮立即原地收短并记住原半屏/小窗尺寸。
                     if current.frame.width > record.lastApplied.width + 40 {
@@ -194,7 +206,7 @@ private actor DockWorkAreaReader {
                     // 普通拖拽改小或缩放动画中间帧：停稳 70ms 后确认已变为普通窗口，记下停稳尺寸并释放旧接管。
                     if time - moving.firstSeen < 0.07 { continue }
                     if let number = record.number,
-                       DockWorkAreaGeometry.adjustedFrame(current.frame, zones: request.zones, allowIntruding: true) == nil {
+                       DockWorkAreaGeometry.adjustedFrame(current.frame, zones: zones, allowIntruding: true) == nil {
                         settledFrames[number] = current.frame
                     }
                     records[key] = nil; candidates[key] = nil; counts.skippedCount += 1
@@ -206,7 +218,7 @@ private actor DockWorkAreaReader {
                 }
             }
             record.moving = nil
-            let desired = DockWorkAreaGeometry.adjustedFrame(record.original, zones: request.zones, allowIntruding: true)?.frame ?? record.original
+            let desired = DockWorkAreaGeometry.adjustedFrame(record.original, zones: zones, allowIntruding: true)?.frame ?? record.original
             if !DockWorkAreaGeometry.approximatelyEqual(current.frame, desired) {
                 guard let applied = write(desired, to: record.window, expected: current.frame, process: record.process,
                                           primaryHeight: request.primaryHeight, lease: lease, deadline: deadline) else { continue }
@@ -221,13 +233,13 @@ private actor DockWorkAreaReader {
             record.revision = request.revision
             records[key] = record
         }
-        guard !request.zones.isEmpty, permitted(lease, deadline: deadline) else { return report() }
+        guard !zones.isEmpty, permitted(lease, deadline: deadline) else { return report() }
         var immediateScanned = Set<pid_t>()
         for process in ([request.front].compactMap { $0 } + request.priorityProcesses) where process.isValid && immediateScanned.insert(process.pid).inserted {
             scan(process: process, request: request, visibleFrames: nil,
                  lease: lease, deadline: min(deadline, started + 0.45))
         }
-        if request.fullScan {
+        if request.fullScan || request.sweepsAll {
             var seen = Set<pid_t>()
             for process in pools.flatMap({ $0 }) where seen.insert(process.pid).inserted {
                 guard permitted(lease, deadline: deadline) else { break }
@@ -254,11 +266,13 @@ private actor DockWorkAreaReader {
         guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &rawWindows) == .success,
               let windows = rawWindows as? [AXUIElement] else { return }
         let prefix = "\(process.pid):\(process.identity):"
+        let zones = request.activeZones
         var visibleKeys = Set<String>()
         for window in windows.prefix(32) {
             guard permitted(lease, deadline: deadline), process.isValid else { break }
             let key = prefix + String(CFHash(window))
             visibleKeys.insert(key)
+            if records[key] == nil { adoptRecord(for: window, key: key, prefix: prefix) }
             guard records[key] == nil else { continue }
             guard let current = state(of: window, primaryHeight: request.primaryHeight) else {
                 candidates[key] = nil
@@ -269,7 +283,7 @@ private actor DockWorkAreaReader {
                 continue
             }
             guard visibleFrames.map({ frames in frames.contains { DockWorkAreaGeometry.approximatelyEqual($0, current.frame, tolerance: 3) } }) ?? true,
-                  let adjustment = DockWorkAreaGeometry.adjustedFrame(current.frame, zones: request.zones,
+                  let adjustment = DockWorkAreaGeometry.adjustedFrame(current.frame, zones: zones,
                                                                       allowIntruding: !released.contains(key)) else {
                 // 普通小窗、拖动后的新位置和非标准状态不保留旧的稳定计时。
                 candidates[key] = nil
@@ -310,17 +324,29 @@ private actor DockWorkAreaReader {
             }
         }
         // 只清理本次完整列出的应用，不能把未轮询的其他应用恢复资格误删。
+        // 全屏的屏上，桌面窗口不在这份列表里，不等于关了，接管记录要留着。
         if permitted(lease, deadline: deadline), windows.count <= 32 {
-            for key in Array(records.keys) where key.hasPrefix(prefix) && !visibleKeys.contains(key) { records[key] = nil }
+            for key in Array(records.keys) where key.hasPrefix(prefix) && !visibleKeys.contains(key)
+                && !(records[key].map { request.isPaused($0.lastApplied) } ?? false) { records[key] = nil }
             candidates = candidates.filter { !$0.key.hasPrefix(prefix) || visibleKeys.contains($0.key) }
             released = released.filter { !$0.hasPrefix(prefix) || visibleKeys.contains($0) }
             snappedBack = snappedBack.filter { !$0.hasPrefix(prefix) || visibleKeys.contains($0) }
         }
     }
 
+    /// 窗口离开眼前的桌面再回来，系统可能换一个新句柄，窗口编号不变：把原来的接管记录接过来，退出时才还原得了。
+    private func adoptRecord(for window: AXUIElement, key: String, prefix: String) {
+        guard records.keys.contains(where: { $0.hasPrefix(prefix) }), let number = DockFloatingAvoidance.windowNumber(window),
+              let old = records.first(where: { $0.key.hasPrefix(prefix) && $0.value.number == number }) else { return }
+        records[old.key] = nil
+        records[key] = old.value
+        records[key]?.window = window
+    }
+
     /// 按优先级分三池：待第二眼确认的、窗口正伸进应用栏的、其余已接管的；每池按进程号排序供轮换。
     private func backgroundPools(for request: DockWorkAreaRequest, visibleFrames: [pid_t: [CGRect]]) -> [[DockWorkAreaProcess]] {
-        guard !request.zones.isEmpty else { return [] }
+        let zones = request.activeZones
+        guard !zones.isEmpty else { return [] }
         let managed = Set(records.values.map { $0.process.pid })
         let pending = Set(candidates.filter { !$0.value.coolingDown }.keys.compactMap { pid_t($0.prefix { $0 != ":" }) })
         var intruding = Set<pid_t>()
@@ -328,7 +354,7 @@ private actor DockWorkAreaReader {
         let eligible = request.regularProcesses.filter { process in
             guard process.pid != request.front?.pid, !priorityPIDs.contains(process.pid), process.isValid,
                   let frames = visibleFrames[process.pid] else { return false }
-            if frames.contains(where: { DockWorkAreaGeometry.adjustedFrame($0, zones: request.zones, allowIntruding: true) != nil }) {
+            if frames.contains(where: { DockWorkAreaGeometry.adjustedFrame($0, zones: zones, allowIntruding: true) != nil }) {
                 intruding.insert(process.pid)
             }
             return managed.contains(process.pid) || intruding.contains(process.pid)
@@ -339,7 +365,8 @@ private actor DockWorkAreaReader {
     }
 
     /// 顺带记下不需要让位的窗口停稳的尺寸：每轮都会读整张列表，放大前不管是不是前台、有没有被扫描都能记到。
-    private func visibleWindowFrames(primaryHeight: CGFloat, zones: [DockWorkAreaZone]) -> [pid_t: [CGRect]] {
+    private func visibleWindowFrames(for request: DockWorkAreaRequest) -> [pid_t: [CGRect]] {
+        let zones = request.activeZones
         // 窗口列表向子进程现要（见 WindowFeed）：在本进程读会占住窗口服务连接锁，让主线程提交界面干等。
         let windows = WindowListFeed.shared.windows()
         var result: [pid_t: [CGRect]] = [:]
@@ -350,9 +377,10 @@ private actor DockWorkAreaReader {
             let bounds = item.bounds, pid = item.owner, number = item.number
             guard item.layer == 0, item.alpha > 0, bounds.width >= 280, bounds.height >= 160 else { continue }
             // 不读取窗口名；后台接管必须能与本轮公开的 onscreen 几何匹配。
-            let frame = CGRect(x: bounds.minX, y: primaryHeight - bounds.maxY, width: bounds.width, height: bounds.height)
+            let frame = CGRect(x: bounds.minX, y: request.primaryHeight - bounds.maxY, width: bounds.width, height: bounds.height)
             result[pid, default: []].append(frame)
-            guard DockWorkAreaGeometry.adjustedFrame(frame, zones: zones, allowIntruding: true) == nil,
+            // 全屏时的尺寸不是放大前的尺寸，不记。
+            guard !request.isPaused(frame), DockWorkAreaGeometry.adjustedFrame(frame, zones: zones, allowIntruding: true) == nil,
                   !(applied[number].map { DockWorkAreaGeometry.approximatelyEqual($0, frame) } ?? false) else { continue }
             seen.insert(number)
             if let last = unsettledFrames[number], DockWorkAreaGeometry.approximatelyEqual(last.frame, frame) {
@@ -503,6 +531,8 @@ final class DockWorkAreaService {
     private(set) var lastReport = DockWorkAreaReport()
     private let reader = DockWorkAreaReader()
     private var areas: [DockReservedArea] = []
+    private var pausedDisplays = Set<String>()
+    private var needsSweep = false
     private var revision: UInt64 = 0
     private var enabled = false
     private var observers: [NSObjectProtocol] = []
@@ -575,9 +605,13 @@ final class DockWorkAreaService {
         requestWindowUpdate()
     }
 
-    func update(_ areas: [DockReservedArea]) {
-        guard self.areas != areas else { return }
-        self.areas = areas; revision &+= 1
+    /// areas 传平时的占位；pausedDisplays 是其中正在显示全屏的屏。进全屏时若把占位当成没有，桌面上的窗口会被放回铺满，
+    /// 切回来又要重新收短，看着就是窗口被顶上去一次。
+    func update(_ areas: [DockReservedArea], pausedDisplays: Set<String> = []) {
+        guard self.areas != areas || self.pausedDisplays != pausedDisplays else { return }
+        if self.areas != areas { self.areas = areas; revision &+= 1 }
+        if !self.pausedDisplays.isSubset(of: pausedDisplays) { needsSweep = true }
+        self.pausedDisplays = pausedDisplays
         invalidatePass(); requestWindowUpdate()
     }
 
@@ -669,7 +703,8 @@ final class DockWorkAreaService {
         let request = DockWorkAreaRequest(zones: zones, primaryHeight: primaryHeight, revision: revision,
             front: front, priorityProcesses: priority, regularProcesses: regular,
             lastStationaryClickTime: lastStationaryClickTime, lastStationaryClickPoint: lastStationaryClickPoint,
-            fullScan: fullScan)
+            fullScan: fullScan, pausedDisplays: pausedDisplays, sweepsAll: needsSweep)
+        needsSweep = false
         let lease = DockWorkAreaLease(); self.lease = lease
         workTask = Task { [weak self, reader] in
             let result = await reader.synchronize(request, lease: lease)
@@ -679,6 +714,7 @@ final class DockWorkAreaService {
             for event in events { onEvent?(event) }
             if let retry { scheduleRetry(at: retry) }
             workTask = nil; self.lease = nil
+            if !lease.isValid, request.sweepsAll { needsSweep = true }
             if lease.isValid, enabled { publish(result) }
             if needsPass { needsPass = false; requestPass() }
         }

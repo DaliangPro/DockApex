@@ -106,7 +106,8 @@ final class SystemSwitches {
     }
 }
 
-/// 快速控制：栏上四个圆钮，点哪个切哪个；右键展开，另有夜览、屏幕保护和防休眠时长。
+/// 快速控制：栏上四个圆钮只显示开着没有，单击展开面板，在里面切换；另有夜览、屏幕保护和防休眠时长。
+/// 栏上不直接切换：误触太多（用户指定）。
 @MainActor
 final class QuickControlsWidget: DockWidget {
     enum Control: Int, CaseIterable {
@@ -148,7 +149,6 @@ final class QuickControlsWidget: DockWidget {
     }
 
     var summary: String { "快速控制" }
-    var actsOnClick: Bool { true }
 
     /// 是不是开着；点一下就执行的（锁屏、屏幕保护）没有开关状态，为 nil。
     func isOn(_ control: Control) -> Bool? {
@@ -205,15 +205,7 @@ final class QuickControlsWidget: DockWidget {
     /// 正开着的那一档。
     func isAwake(minutes: Int?) -> Bool { awake.isOn && awake.minutes == minutes }
 
-    /// 单击圆钮直接切换；键盘和旁白打开时没有位置，展开面板来选。
-    func activate(unit: CGPoint?, span: Int) -> Bool {
-        guard let unit else { return true }
-        // 按圆钮排布的范围均分。
-        let size = CGSize(width: span > 1 ? 76 : 37, height: 37), box = CGRect(origin: .zero, size: size).insetBy(dx: 5.9, dy: 5.9)
-        let point = CGPoint(x: (unit.x * size.width - box.minX) / box.width, y: (unit.y * size.height - box.minY) / box.height)
-        perform(Control.onBar[QuickTileGeometry.slot(at: point, wide: span > 1)])
-        return false
-    }
+    func activate(unit: CGPoint?, span: Int) -> Bool { true }
 
     var panelWidth: CGFloat? { 300 }
     func panelVisibilityChanged(_ visible: Bool) { if visible { refresh() } }
@@ -224,7 +216,7 @@ final class QuickControlsWidget: DockWidget {
         panelView = view
         return view
     }
-    func menuItems() -> [NSMenuItem] { [ShelfMenuItem("全部开关…") { [weak self] in self?.onOpenRequest?() }] }
+    func menuItems() -> [NSMenuItem] { [] }
 
     func draw(in rect: CGRect, span: Int, base: CGFloat) {
         drawn = lit

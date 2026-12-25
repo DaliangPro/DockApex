@@ -90,14 +90,6 @@ enum WidgetClockText {
     }
 }
 
-/// 快速控制栏上的四个圆钮：小号两行两列，中号一行。位置都按图标方块的比例算，左下为原点。
-enum QuickTileGeometry {
-    static func slot(at unit: CGPoint, wide: Bool) -> Int {
-        let x = min(0.999, max(0, unit.x)), y = min(0.999, max(0, unit.y))
-        return wide ? Int(x * 4) : (x < 0.5 ? 0 : 1) + (y < 0.5 ? 2 : 0)
-    }
-}
-
 /// 滚动调音量：触控板按点数，滚轮按格数；往上推变响，不管是不是自然滚动。
 enum VolumeScroll {
     static func step(deltaY: CGFloat, precise: Bool, inverted: Bool) -> Double {

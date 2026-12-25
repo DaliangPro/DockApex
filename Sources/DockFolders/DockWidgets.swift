@@ -22,8 +22,8 @@ protocol DockWidget: AnyObject {
     func draw(in rect: CGRect, span: Int, base: CGFloat)
     /// 设置里示意 Dock 上的样子：静止的整张图；栏上靠动画图层补齐的内容在这里一并画出来。
     func drawStill(in rect: CGRect, span: Int, base: CGFloat)
-    /// 叠在栏上样子之上的动画图层，坐标与 draw 的 rect 相同；没有动画返回 nil。同样的参数应返回同一个图层。
-    func liveLayer(size: CGSize, span: Int, base: CGFloat) -> CALayer?
+    /// 叠在栏上样子之上的动画，坐标与 draw 的 rect 相同，每条应用栏各取一份图层；没有动画返回 nil。同样的参数应返回同一个来源。
+    func liveSource(size: CGSize, span: Int, base: CGFloat) -> PondSource?
     /// 单击：返回 true 表示展开面板。unit 是点击在条目内的相对位置（左下为 0,0）；键盘或辅助功能打开时为 nil。
     func activate(unit: CGPoint?, span: Int) -> Bool
     /// 展开面板的内容，宽度已定，高度取内容的 fittingSize。
@@ -34,7 +34,7 @@ protocol DockWidget: AnyObject {
     /// 右键菜单项。不用子菜单：含子菜单的菜单长不出来，只能单独弹出。
     func menuItems() -> [NSMenuItem]
     func drop(_ urls: [URL])
-    /// 单击用来做事、不展开面板的（快速控制、计时器）：面板从右键菜单里打开。
+    /// 单击用来做事、不展开面板的（计时器）：面板从右键菜单里打开。
     var actsOnClick: Bool { get }
     /// 指针停在上面滚动。往上推是正数，1 是从头到尾。
     func scroll(_ step: Double)
@@ -44,7 +44,7 @@ extension DockWidget {
     var isShown: Bool { true }
     var acceptsFileDrops: Bool { false }
     func drawStill(in rect: CGRect, span: Int, base: CGFloat) { draw(in: rect, span: span, base: base) }
-    func liveLayer(size: CGSize, span: Int, base: CGFloat) -> CALayer? { nil }
+    func liveSource(size: CGSize, span: Int, base: CGFloat) -> PondSource? { nil }
     func makePanelContent(width: CGFloat) -> NSView? { nil }
     var panelWidth: CGFloat? { nil }
     func panelVisibilityChanged(_ visible: Bool) {}
@@ -194,7 +194,7 @@ final class DockWidgetController {
             sample: { rect, _, _ in FileShelfWidget.drawSample(in: rect) },
         DockWidgetKind(kind: ShelfModule.shortcuts, name: "快捷指令", spans: [1, 2, 4], defaultSpan: 2, purpose: "点一下就运行") { ShortcutsWidget(module: $0) }
             sample: { rect, span, _ in ShortcutsWidget.drawSample(in: rect, span: span) },
-        DockWidgetKind(kind: ShelfModule.quickControls, name: "快速控制", spans: [1, 2], defaultSpan: 2, purpose: "常用开关一点就切", single: true) { QuickControlsWidget(module: $0) }
+        DockWidgetKind(kind: ShelfModule.quickControls, name: "快速控制", spans: [1, 2], defaultSpan: 2, purpose: "常用开关放在一块面板里", single: true) { QuickControlsWidget(module: $0) }
             sample: { rect, span, _ in QuickControlsWidget.draw(in: rect, span: span, lit: [.awake, .icons]) },
         DockWidgetKind(kind: ShelfModule.sound, name: "声音", spans: [1, 2], defaultSpan: 2, purpose: "滚动调音量，换设备", single: true) { SoundWidget(module: $0) }
             sample: { rect, span, _ in SoundWidget.draw(in: rect, span: span, symbol: "laptopcomputer", name: "本机扬声器", volume: 58) },
@@ -399,7 +399,7 @@ final class DockWidgetController {
         var item = DockDisplayItem(id: widget.module.id, name: widget.summary, icon: image, isRunning: false, isGroup: false,
                                    section: .files, acceptsFileDrops: widget.acceptsFileDrops)
         item.span = span
-        item.liveLayer = widget.liveLayer(size: image.size, span: span, base: base)
+        item.liveSource = widget.liveSource(size: image.size, span: span, base: base)
         return item
     }
 

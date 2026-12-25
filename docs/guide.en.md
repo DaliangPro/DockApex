@@ -75,7 +75,7 @@ Rest the pointer on a running app and thumbnails of its windows pop up, minimize
 - **External Disks**: appears only while a disk is connected; shows free space and ejects disks.
 - **Shortcuts**: one, two or four buttons that run your shortcuts.
 - **AI Usage**: how much of your Claude, Codex, Grok and Antigravity quota is used, updated every 15 minutes. Each tool's command line must be installed and signed in; Grok's number updates only when you use its command line.
-- **Quick Controls**: keep awake, dark mode, desktop icons and lock screen; the panel adds Night Shift, the screen saver and how long to stay awake.
+- **Quick Controls**: shows keep awake, dark mode, desktop icons and lock screen at a glance. Click it to open the panel and switch them there; the panel adds Night Shift, the screen saver and how long to stay awake.
 - **Sound**: scroll over it to change the volume; the panel mutes and switches output and input devices.
 - **Weather**: current conditions, with hourly and daily forecasts in the panel. Up to 6 cities; swipe to switch between them. Updated every half hour.
 - **Clock**: a clock face, or the time and date; the panel shows up to 6 cities.

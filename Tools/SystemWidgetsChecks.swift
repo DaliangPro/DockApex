@@ -42,7 +42,7 @@ struct SystemWidgetsChecks {
     static func main() {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
-        quick(); sound(); weather(); cities(); swipe(); clock(); timer(); usage(); batteries(); days(); yearlyOff(); statusRelease(); status(); disks(); settingsPage(); samples()
+        quick(); sound(); weather(); cities(); swipe(); clock(); timer(); usage(); batteries(); days(); yearlyOff(); statusRelease(); ponds(); status(); disks(); settingsPage(); samples()
         print("通过 \(checks) 项")
     }
 
@@ -58,20 +58,19 @@ struct SystemWidgetsChecks {
         widget!.onContentChange = { redrawn += 1 }
         widget!.onModuleChange = { [weak widget] module, _ in saved.append(module.minutes); widget?.module = module }
 
-        check(widget!.activate(unit: CGPoint(x: 0.15, y: 0.5), span: 2) == false && center.isOn, "点第一个圆钮开防休眠，不展开面板")
-        _ = widget!.activate(unit: CGPoint(x: 0.15, y: 0.5), span: 2)
-        check(!center.isOn && widget!.isOn(.awake) == false, "再点一下关")
-        check(redrawn > 0, "栏上的圆钮要重画")
-        _ = widget!.activate(unit: CGPoint(x: 0.38, y: 0.5), span: 2); check(dark, "第二个是深色模式")
-        _ = widget!.activate(unit: CGPoint(x: 0.62, y: 0.5), span: 2); check(!icons && widget!.state(.icons) == "已隐藏", "第三个是桌面图标")
-        _ = widget!.activate(unit: CGPoint(x: 0.88, y: 0.5), span: 2); check(done.last == "锁屏", "第四个是锁屏")
-        _ = widget!.activate(unit: CGPoint(x: 0.7, y: 0.7), span: 1); check(!dark, "小号右上是深色模式")
-        _ = widget!.activate(unit: CGPoint(x: 0.3, y: 0.3), span: 1); check(icons, "小号左下是桌面图标")
-        check(widget!.activate(unit: nil, span: 2), "键盘和旁白打开时展开面板")
-        check(widget!.actsOnClick && widget!.menuItems().map(\.title) == ["全部开关…"], "右键是菜单，面板从里面打开")
+        for span in [1, 2] {
+            for x in [0.15, 0.38, 0.62, 0.88] { for y in [0.3, 0.7] { check(widget!.activate(unit: CGPoint(x: x, y: y), span: span), "点栏上哪里都只展开面板") } }
+        }
+        check(!center.isOn && !dark && icons && done.isEmpty && redrawn == 0, "点栏上不切换任何开关")
+        check(!widget!.actsOnClick && widget!.menuItems().isEmpty, "单击就是展开，右键里不用再放一项")
 
         let view = widget!.makePanelContent(width: 272) as! QuickControlsPanelView, window = host(view)
         let full = view.fittingSize.height
+        press(view, "防休眠"); check(center.isOn && redrawn > 0, "面板里开防休眠，栏上的圆钮要重画")
+        press(view, "防休眠"); check(!center.isOn, "再点一下关")
+        press(view, "深色模式"); check(dark, "面板里切深色模式")
+        press(view, "桌面图标"); check(!icons && widget!.state(.icons) == "已隐藏", "面板里切桌面图标")
+        press(view, "锁屏"); check(done.last == "锁屏", "面板里锁屏")
         press(view, "夜览"); check(night == true && zone(view, "夜览")?.value == "开着", "面板里切夜览")
         press(view, "屏幕保护"); check(done.last == "屏保", "面板里开屏幕保护")
         press(view, "30 分钟"); check(center.isOn && center.minutes == 30 && saved == [30], "选时长就打开并记住")
@@ -409,6 +408,28 @@ struct SystemWidgetsChecks {
     static func hover(_ view: WidgetPanelView, _ label: String) {
         guard let zone = zone(view, label) else { preconditionFailure("找不到“\(label)”") }
         send(view, .mouseMoved, CGPoint(x: zone.rect.midX, y: zone.rect.midY))
+    }
+
+    /// 两块屏各有一条应用栏时，同一个小组件在两边都要有水。
+    static func ponds() {
+        for span in [1, 2] {
+            let controller = DockWidgetController(), module = ShelfModule(kind: ShelfModule.systemStatus, span: span)
+            controller.sync([module])
+            guard let widget = controller.widget(for: module.id) as? SystemStatusWidget else { preconditionFailure("要有系统状态") }
+            func read(_ used: UInt64) { widget.receive(.init(time: 1, cpu: 0.2, memoryUsed: used, memoryTotal: 100, downloadPerSecond: 0, uploadPerSecond: 0, topApps: [])) }
+            func item() -> DockDisplayItem { controller.displayItems(position: .bottom, iconSize: 37)[0] }
+            read(50)
+            let first = item(); var bars = [DockMotionIcon(item: first), DockMotionIcon(item: first)]
+            func water(_ icon: DockMotionIcon) -> CALayer? { icon.layer?.sublayers?.first { $0.mask != nil } }
+            check(water(bars[0]) != nil && water(bars[1]) != nil && water(bars[0]) !== water(bars[1]), "两条应用栏上都有水")
+            let before = bars.map { water($0)! }, level = before.map { $0.sublayers![0].mask!.position.y }
+            read(70); for icon in bars { icon.update(item()) }
+            check(zip(bars, before).allSatisfy { water($0) === $1 }, "读数变了还是原来那份水，波浪不断")
+            check(zip(before, level).allSatisfy { $0.sublayers![0].mask!.position.y > $1 + 3 }, "两边的水位一起涨")
+            bars.removeLast(); read(40); bars[0].update(item())
+            check(water(bars[0])!.sublayers![0].mask!.position.y < level[0], "拔掉一块屏后另一边照常")
+            controller.sync([])
+        }
     }
 
     static func status() {

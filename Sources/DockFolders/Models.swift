@@ -15,8 +15,8 @@ struct DockDisplayItem {
     var memberCount = 0
     /// 占几格（小组件可为 2 格、4 格）；图标恒为 1。
     var span = 1
-    /// 叠在图像上的动画图层（小组件的气泡等），按图像的点尺寸搭好，随条目缩放；动画由系统渲染进程跑，不占主线程。
-    var liveLayer: CALayer? = nil
+    /// 叠在图像上的动画（系统状态的水），按图像的点尺寸搭好，随条目缩放；动画由系统渲染进程跑，不占主线程。
+    var liveSource: PondSource? = nil
     /// 画面马上就到（最小化窗口正在截图）：刚入栏时先占位不露面，等画面到了再淡入。
     var awaitsArtwork = false
 }

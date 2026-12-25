@@ -317,7 +317,7 @@ final class SystemStatusWidget: DockWidget {
 
     // MARK: 栏上的样子
 
-    /// 只看一项时位图里是没有水的样子；水和水里的字在动画图层里（见 liveLayer），由系统渲染进程播放。
+    /// 只看一项时位图里是没有水的样子；水和水里的字在动画图层里（见 liveSource），由系统渲染进程播放。
     func draw(in rect: CGRect, span: Int, base: CGFloat) {
         if let level { Self.drawLevel(in: rect, span: span, level, wet: false) }
         else { Self.drawColumns(in: rect, span: span, cpu: latest?.cpu ?? 0, memory: latest?.memory ?? 0, battery: latest?.battery) }
@@ -409,22 +409,50 @@ final class SystemStatusWidget: DockWidget {
 
     // MARK: 水面
 
-    private var pool: PondLayer?
+    private var pool: PondSource?
     /// 水里那张图画的是什么：应用栏每次刷新都会来取图层，内容没变就不重画。
     private var wetKey = ""
     /// 波浪按同一个起点算相位，重建时不跳。
     private let waveEpoch = CACurrentMediaTime()
 
-    func liveLayer(size: CGSize, span: Int, base: CGFloat) -> CALayer? {
+    func liveSource(size: CGSize, span: Int, base: CGFloat) -> PondSource? {
         guard let level else { pool = nil; return nil }
-        if pool?.pond.size != size { pool = PondLayer(Pond(size: size), epoch: waveEpoch); wetKey = "" }
+        if pool?.pond.size != size { pool = PondSource(Pond(size: size), epoch: waveEpoch); wetKey = "" }
         let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let key = "\(span) \(dark) \(level.name) \(Self.percent(level.value)) \(level.value > 0.8) \(Self.percent(level.other))"
         let wet = key == wetKey ? nil : DockWidgetDrawing.image(size: size) { Self.drawLevel(in: $0, span: span, level, wet: true) }
         wetKey = key
         pool?.show(wet, value: level.value)
-        return pool?.container
+        return pool
     }
+}
+
+/// 栏上的水的来源。一个图层只能挂在一处，每块屏的应用栏各要一份，水位和画面一起更新。
+@MainActor
+final class PondSource {
+    let pond: Pond
+    private let epoch: CFTimeInterval
+    private var ponds: [PondLayer] = []
+    private var wet: NSImage?
+    private var value = 0.0
+
+    init(_ pond: Pond, epoch: CFTimeInterval) { self.pond = pond; self.epoch = epoch }
+
+    /// 新做一份，拿到后马上挂上；不再挂在任何图标上的随后丢掉。
+    func makeLayer() -> CALayer {
+        dropUnused()
+        let layer = PondLayer(pond, epoch: epoch)
+        layer.show(wet, value: value)
+        ponds.append(layer)
+        return layer.container
+    }
+    func show(_ wet: NSImage?, value: Double) {
+        dropUnused()
+        if let wet { self.wet = wet }
+        self.value = value
+        for pond in ponds { pond.show(wet, value: value) }
+    }
+    private func dropUnused() { ponds.removeAll { $0.container.superlayer == nil } }
 }
 
 /// 一池水的尺寸和水面形状。栏上按画布 37 点高换算到实际大小，面板上是一整块。左下为原点。

@@ -314,3 +314,47 @@ private let lgZone = DockWorkAreaZone(displayUUID: "LG", screenFrame: lgScreen, 
     #expect(DockWorkAreaGeometry.floatingAdjustment(upperCapsuleWithShadow, zones: [upperZone], allScreenFrames: allScreens)
             == CGPoint(x: 1180, y: 57))
 }
+
+@Test("窗口归到它主要所在的那块屏，全屏时只暂停那一块")
+func zoneContainingWindow() {
+    func zone(_ name: String, _ screen: CGRect) -> DockWorkAreaZone {
+        DockWorkAreaZone(displayUUID: name, screenFrame: screen, usableFrame: screen,
+                         reservedFrame: CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: 57), position: .bottom)
+    }
+    let zones = [zone("LG", CGRect(x: 0, y: 0, width: 2560, height: 1440)), zone("内建屏", CGRect(x: 252, y: -1329, width: 2056, height: 1329))]
+    #expect(DockWorkAreaGeometry.zone(containing: CGRect(x: 0, y: 57, width: 2560, height: 1350), zones: zones)?.displayUUID == "LG")
+    #expect(DockWorkAreaGeometry.zone(containing: CGRect(x: 252, y: -1272, width: 2056, height: 1240), zones: zones)?.displayUUID == "内建屏")
+    #expect(DockWorkAreaGeometry.zone(containing: CGRect(x: 300, y: -20, width: 900, height: 700), zones: zones)?.displayUUID == "LG")
+    #expect(DockWorkAreaGeometry.zone(containing: CGRect(x: 5000, y: 0, width: 500, height: 500), zones: zones) == nil)
+}
+
+@Test("高大的透明浮条整体上移，铺满的遮罩和放不下的不动")
+func tallFloatingWindows() {
+    let lg = CGRect(x: 0, y: 0, width: 2560, height: 1440), builtIn = CGRect(x: 252, y: -1329, width: 2056, height: 1329)
+    func zone(_ name: String, _ screen: CGRect, _ position: DockPosition = .bottom) -> DockWorkAreaZone {
+        let reserved = switch position {
+        case .bottom: CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: 57)
+        case .left: CGRect(x: screen.minX, y: screen.minY, width: 57, height: screen.height)
+        case .right: CGRect(x: screen.maxX - 57, y: screen.minY, width: 57, height: screen.height)
+        }
+        return DockWorkAreaZone(displayUUID: name, screenFrame: screen, usableFrame: CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: screen.height - 30),
+                                reservedFrame: reserved, position: position)
+    }
+    let zones = [zone("LG", lg), zone("内建屏", builtIn)]
+    func moved(_ frame: CGRect, tall: Bool = true) -> CGPoint? {
+        DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: [lg, builtIn], allowsTall: tall)
+    }
+    // Typeless 的录音浮条：750×500，底边贴着它以为的可用区底边。
+    let bar = CGRect(x: 905, y: 0, width: 750, height: 500)
+    #expect(moved(bar) == CGPoint(x: 905, y: 57))
+    #expect(moved(bar, tall: false) == nil)
+    #expect(moved(CGRect(x: 905, y: -1329, width: 750, height: 500)) == CGPoint(x: 905, y: -1272))
+    #expect(moved(CGRect(x: 880, y: 20, width: 800, height: 800)) == CGPoint(x: 880, y: 77))
+    #expect(moved(CGRect(x: 905, y: 57, width: 750, height: 500)) == nil)
+    #expect(moved(lg) == nil && moved(CGRect(x: 0, y: 0, width: 2560, height: 1410)) == nil)
+    #expect(moved(CGRect(x: 905, y: 0, width: 750, height: 1380)) == nil)
+    #expect(moved(CGRect(x: 905, y: -40, width: 750, height: 700)) == nil)
+    let left = [zone("LG", lg, .left)], right = [zone("LG", lg, .right)]
+    #expect(DockWorkAreaGeometry.floatingAdjustment(CGRect(x: 0, y: 300, width: 400, height: 800), zones: left, allowsTall: true) == CGPoint(x: 57, y: 300))
+    #expect(DockWorkAreaGeometry.floatingAdjustment(CGRect(x: 2160, y: 300, width: 400, height: 800), zones: right, allowsTall: true) == CGPoint(x: 2103, y: 300))
+}

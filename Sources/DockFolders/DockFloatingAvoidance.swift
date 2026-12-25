@@ -38,7 +38,8 @@ final class DockFloatingAvoidance: @unchecked Sendable {
     private var nativeSettledAfter: Date?
     private var tracked: [CGWindowID: Tracked] = [:]
     private var onScreenWindows = Set<CGWindowID>()
-    private var highLayerWindows = Set<CGWindowID>()
+    /// 浮在普通窗口上面的窗口和它的层级。
+    private var highLayers: [CGWindowID: Int] = [:]
     private var elementCache: [CGWindowID: AXUIElement] = [:]
     private var elementOwner: [CGWindowID: pid_t] = [:]
     private var systemCache: [pid_t: Bool] = [:]
@@ -56,7 +57,8 @@ final class DockFloatingAvoidance: @unchecked Sendable {
     private var observerThread: Thread?
     private var observerLoop: CFRunLoop?
     private var observers: [pid_t: AXObserver] = [:]
-    private var workspaceObservers: [NSObjectProtocol] = []
+    private var runningObserver: NSKeyValueObservation?
+    private var launchObserver: NSObjectProtocol?
     private var scanQueued = false
     private var nudgeQueued = false
     private var burstUntil: TimeInterval = 0
@@ -88,18 +90,21 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         thread.start()
         ready.wait()
         for app in NSWorkspace.shared.runningApplications { watch(app) }
-        let center = NSWorkspace.shared.notificationCenter
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+        // 后台类 App（没有 Dock 图标的语音输入条、截图工具等）启动和退出时系统不发启动、退出通知，要看运行列表的变化。
+        runningObserver = NSWorkspace.shared.observe(\.runningApplications, options: [.new, .old]) { [weak self] _, change in
+            for app in change.newValue ?? [] where change.kind == .insertion { self?.watch(app) }
+            for app in change.oldValue ?? [] where change.kind == .removal { self?.unwatch(app.processIdentifier) }
+        }
+        // 刚进列表时 App 的类型可能还没报上来，苹果自带的普通 App 会被当成后台进程跳过；等启动通知再登记一次，已登记的不重复。
+        launchObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { self?.watch(app) }
-        })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            if let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier { self?.unwatch(pid) }
-        })
+        }
     }
 
     /// 全部普通窗口应用（含访达、备忘录、Safari 等苹果自带应用）及第三方辅助进程均监听窗口事件；
     /// 苹果后台守护进程、输入法进程（候选框需紧贴光标悬浮在屏蔽层，语音胶囊已走原生 visibleFrame 同步）与本应用自身不监听。
-    private func watch(_ app: NSRunningApplication) {
+    /// 刚启动的 App 还没准备好时登记不上，隔 1、3、9 秒再试。
+    private func watch(_ app: NSRunningApplication, attempt: Int = 0) {
         let pid = app.processIdentifier
         let isRegularApp = app.activationPolicy == .regular
         guard pid != ownPID,
@@ -110,13 +115,20 @@ final class DockFloatingAvoidance: @unchecked Sendable {
             var observer: AXObserver?
             guard AXObserverCreate(pid, dockFloatingObserverCallback, &observer) == .success, let observer else { return }
             let element = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(element, 0.25)
             let context = Unmanaged.passUnretained(self).toOpaque()
             var registered = 0
             for name in [kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
                          kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXCreatedNotification] {
                 if AXObserverAddNotification(observer, element, name as CFString, context) == .success { registered += 1 }
             }
-            guard registered > 0 else { return }
+            guard registered > 0 else {
+                guard attempt < 3 else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + pow(3, Double(attempt))) { [weak self] in
+                    if !app.isTerminated { self?.watch(app, attempt: attempt + 1) }
+                }
+                return
+            }
             CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
             self.observers[pid] = observer
         }
@@ -134,7 +146,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
                 self.elementCache.removeValue(forKey: wid)
                 self.elementOwner.removeValue(forKey: wid)
                 self.onScreenWindows.remove(wid)
-                self.highLayerWindows.remove(wid)
+                self.highLayers.removeValue(forKey: wid)
             }
         }
         guard let loop = observerLoop else { return }
@@ -246,7 +258,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         let element = wrapped.raw
         guard let wid = Self.windowNumber(element),
               onScreenWindows.contains(wid),
-              isNonRegular(pid) || highLayerWindows.contains(wid) else { return }
+              isNonRegular(pid) || highLayers[wid] != nil else { return }
         AXUIElementSetMessagingTimeout(element, 0.08)
         guard Self.hasAllowedWindowRole(element), !Self.isMinimized(element) else { return }
         let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
@@ -254,7 +266,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         let actual = CGRect(x: position.x, y: primaryHeight - position.y - size.height, width: size.width, height: size.height)
         guard !alreadyHonorsNativeReservation(pid: pid, frame: actual),
               !Self.isUserDragging(near: actual, primaryHeight: primaryHeight),
-              let target = DockWorkAreaGeometry.floatingAdjustment(actual, zones: zones, allScreenFrames: allScreenFrames) else { return }
+              let target = adjustment(actual, element: element, layer: highLayers[wid] ?? 0) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         var state = tracked[wid] ?? Tracked()
         if DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: state.movedFrom, movedAt: state.movedAt, current: actual, now: now) {
@@ -295,10 +307,10 @@ final class DockFloatingAvoidance: @unchecked Sendable {
             guard pid != ownPID, info.layer >= 0, info.alpha > 0.01 else { continue }
             seen.insert(number)
             let isHighLayer = info.layer > 0
-            if isHighLayer { highLayerWindows.insert(number) } else { highLayerWindows.remove(number) }
+            highLayers[number] = isHighLayer ? info.layer : nil
             let frame = CGRect(x: info.bounds.minX, y: primaryHeight - info.bounds.maxY, width: info.bounds.width, height: info.bounds.height)
             guard !isSystem(pid), !isInputMethod(pid) else { continue }
-            guard let target = DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames) else {
+            guard let target = DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames, allowsTall: isHighLayer) else {
                 if var settled = tracked[number], let movedAt = settled.movedAt, now - movedAt >= 0.35, settled.fights > 0 {
                     settled.fights = 0
                     tracked[number] = settled
@@ -330,7 +342,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
                     continue
                 }
             }
-            let result = move(pid: pid, window: number, frame: frame, to: target, primaryHeight: primaryHeight, isHighLayer: isHighLayer)
+            let result = move(pid: pid, window: number, frame: frame, to: target, primaryHeight: primaryHeight, layer: info.layer)
             // 普通窗口（layer == 0）最小化或恢复动画中边框与 AX 真实尺寸对不上，80ms 后复查。
             if result == .animating, state.mismatch != frame {
                 state.mismatch = frame; tracked[number] = state; needsFastRetry = true; continue
@@ -361,7 +373,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         // 收起或关掉的窗口重新出现时从头算。
         onScreenWindows = seen
         tracked = tracked.filter { seen.contains($0.key) }
-        highLayerWindows = highLayerWindows.filter { seen.contains($0) }
+        highLayers = highLayers.filter { seen.contains($0.key) }
         for wid in Array(elementCache.keys) where !seen.contains(wid) {
             elementCache.removeValue(forKey: wid)
             elementOwner.removeValue(forKey: wid)
@@ -462,6 +474,20 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         return appKitRect.insetBy(dx: -32, dy: -32).contains(pointer)
     }
 
+    /// 浮窗该挪到哪里。高大的只挪浮条一类：层级比 Dock（20）低的标准窗口是用户自己置顶的普通窗口，不动。
+    private func adjustment(_ frame: CGRect, element: AXUIElement, layer: Int) -> CGPoint? {
+        if let target = DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames) { return target }
+        guard layer > 0, let target = DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames, allowsTall: true),
+              layer >= 20 || !Self.isStandardWindow(element) else { return nil }
+        return target
+    }
+
+    private static func isStandardWindow(_ element: AXUIElement) -> Bool {
+        var subrole: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) == .success
+            && (subrole as? String) == kAXStandardWindowSubrole
+    }
+
     private static func hasAllowedWindowRole(_ element: AXUIElement) -> Bool {
         var role: CFTypeRef?
         let allowedRoles: Set<String> = [kAXWindowRole, kAXPopoverRole, "AXSystemDialog"]
@@ -477,7 +503,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
 
     /// 在 App 的辅助功能窗口（含缓存与无焦点面板子元素兜底）里找到该浮窗，真实位置可挪则挪，写后读回核对。
     private func move(pid: pid_t, window number: CGWindowID, frame: CGRect, to target: CGPoint,
-                      primaryHeight: CGFloat, isHighLayer: Bool) -> MoveResult {
+                      primaryHeight: CGFloat, layer: Int) -> MoveResult {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
         let element: AXUIElement
@@ -498,11 +524,14 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         let actual = CGRect(x: position.x, y: primaryHeight - position.y - size.height, width: size.width, height: size.height)
         let destination: CGPoint
         let targetHeight: CGFloat
-        if isHighLayer {
+        if layer > 0 {
             if alreadyHonorsNativeReservation(pid: pid, frame: actual) { return .moved }
             // 高层级浮窗（如微信语音输入胶囊）不会做最小化神灯缩略动画，但会在 60Hz 宽度展开动画中与快照差几像素：
             // 直接按实时 AX 几何现算目标位置，展开动画途中也始终保持在应用栏上方。
-            guard let liveTarget = DockWorkAreaGeometry.floatingAdjustment(actual, zones: zones, allScreenFrames: allScreenFrames) else { return .moved }
+            guard let liveTarget = adjustment(actual, element: element, layer: layer) else {
+                // 快照里要挪、实时看已经在外面的算挪好；用户自己置顶的大窗口不挪，记下来免得反复问。
+                return DockWorkAreaGeometry.floatingAdjustment(actual, zones: zones, allScreenFrames: allScreenFrames, allowsTall: true) == nil ? .moved : .failed
+            }
             destination = liveTarget
             targetHeight = actual.height
         } else {
