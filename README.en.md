@@ -51,7 +51,7 @@ The bar has three sections separated by dividers: on the left, pinned apps and f
 
 ### Window previews
 
-![Window previews popping up over Tabbit; both windows are minimized](docs/images/preview.png)
+![Window previews over TextEdit, showing its two windows](docs/images/preview.png)
 
 Rest the pointer on a running app and thumbnails of its windows pop up, minimized windows included with their real contents. Click a thumbnail to switch to that window (a minimized one is restored first), or × to close it. Works on the bar and inside folder panels.
 
