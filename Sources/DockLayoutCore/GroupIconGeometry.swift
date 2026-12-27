@@ -2,9 +2,9 @@ import CoreGraphics
 
 /// 分组图标的版式：分组图标绘制与拖叠建组动画的落点共用，保证动画终点与真实图标重合。
 enum GroupIconGeometry {
-    /// 与 macOS App 图标网格一致：圆角底板占画布 80.5%（824/1024），这样文件夹和相邻 App 图标视觉大小相同。
+    /// 与栏上的 App 图标一样大：系统图标 128 像素那档的外形占 104 像素，四周各空 12。
     static func plate(in canvas: CGRect) -> CGRect {
-        canvas.insetBy(dx: canvas.width * 0.0977, dy: canvas.height * 0.0977)
+        canvas.insetBy(dx: canvas.width * 12 / 128, dy: canvas.height * 12 / 128)
     }
 
     /// 圆角约为底板边长的 22.5%。

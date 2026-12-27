@@ -52,7 +52,7 @@ Right-click an empty part of the bar and choose Add Widget (添加小组件), or
 | Widget | On the Dock | When opened |
 | --- | --- | --- |
 | **Today** | The date and your next two events, counting down from 30 minutes before | Today's events and to-dos; join Tencent Meeting, Feishu, Zoom and others with one click |
-| **Clock** | A clock face, or the time and date | Time and time difference for up to 6 cities |
+| **Clock** | The time in large digits, with the weekday and date below | Time and time difference for up to 6 cities |
 | **Timer** | Click to start, click to pause; rings when done | Common lengths, custom lengths, a stopwatch |
 | **Day countdown** | Days left until a date that matters | Up to 10 dates; birthdays and the like can repeat every year |
 | **System status** | CPU or memory, shown as a water level | Which apps use the most, with a button to quit them |

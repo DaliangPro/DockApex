@@ -9,6 +9,7 @@ import ApplicationServices
 /// 真实位置尺寸与屏上边框对不上的（最小化或恢复的神灯动画中，屏上边框是贴着底边的小框）。
 /// 挪开后 1.5 秒内又回到被挪走前的原位置算一次较劲，两次后放手，直到这个窗口关掉或被收起再出现；
 /// 跟着光标换到新位置再伸进来不算较劲，继续按新位置挪开。
+/// 输入法：启动时拿到的占位会被系统 Dock 之后的广播清掉，语音条同样要挪；候选框不挪。
 final class DockFloatingAvoidance: @unchecked Sendable {
     struct Report: Sendable { var moved = 0; var released = 0; var lastApp = "" }
     private enum MoveResult { case moved, failed, animating }
@@ -44,6 +45,10 @@ final class DockFloatingAvoidance: @unchecked Sendable {
     private var elementOwner: [CGWindowID: pid_t] = [:]
     private var systemCache: [pid_t: Bool] = [:]
     private var inputMethodCache: [pid_t: Bool] = [:]
+    /// 输入法语音条被我们挪到的底边。它带阴影，挪好后仍伸进占位一点，靠这个认出已经挪过；收起再出现也不重复往上推。
+    private var inputBarSpots: [CGWindowID: CGFloat] = [:]
+    /// 正在监听的输入法进程，只在监听线程上读写。
+    private var observedInputMethods = Set<pid_t>()
     private var nonRegularCache: [pid_t: Bool] = [:]
     private var launchDateCache: [pid_t: Date] = [:]
     private let ownBundlePath = Bundle.main.bundleURL.path
@@ -102,13 +107,13 @@ final class DockFloatingAvoidance: @unchecked Sendable {
     }
 
     /// 全部普通窗口应用（含访达、备忘录、Safari 等苹果自带应用）及第三方辅助进程均监听窗口事件；
-    /// 苹果后台守护进程、输入法进程（候选框需紧贴光标悬浮在屏蔽层，语音胶囊已走原生 visibleFrame 同步）与本应用自身不监听。
+    /// 苹果后台守护进程与本应用自身不监听。输入法只看窗口出现、移动、改尺寸，并且只管语音条（见 inputWindowEvent）。
     /// 刚启动的 App 还没准备好时登记不上，隔 1、3、9 秒再试。
     private func watch(_ app: NSRunningApplication, attempt: Int = 0) {
         let pid = app.processIdentifier
-        let isRegularApp = app.activationPolicy == .regular
+        let isRegularApp = app.activationPolicy == .regular, isInput = Self.isInputMethodApplication(app)
         guard pid != ownPID,
-              isRegularApp || (!Self.isSystemApplication(app, ownBundlePath: ownBundlePath) && !Self.isInputMethodApplication(app)),
+              isRegularApp || !Self.isSystemApplication(app, ownBundlePath: ownBundlePath),
               let loop = observerLoop else { return }
         CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             guard let self, self.observers[pid] == nil else { return }
@@ -118,8 +123,8 @@ final class DockFloatingAvoidance: @unchecked Sendable {
             AXUIElementSetMessagingTimeout(element, 0.25)
             let context = Unmanaged.passUnretained(self).toOpaque()
             var registered = 0
-            for name in [kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
-                         kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXCreatedNotification] {
+            let changes = [kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification]
+            for name in changes + (isInput ? [] : [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXCreatedNotification]) {
                 if AXObserverAddNotification(observer, element, name as CFString, context) == .success { registered += 1 }
             }
             guard registered > 0 else {
@@ -131,6 +136,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
             }
             CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
             self.observers[pid] = observer
+            if isInput { self.observedInputMethods.insert(pid) }
         }
         CFRunLoopWakeUp(loop)
     }
@@ -147,18 +153,43 @@ final class DockFloatingAvoidance: @unchecked Sendable {
                 self.elementOwner.removeValue(forKey: wid)
                 self.onScreenWindows.remove(wid)
                 self.highLayers.removeValue(forKey: wid)
+                self.inputBarSpots.removeValue(forKey: wid)
             }
         }
         guard let loop = observerLoop else { return }
         CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            self?.observedInputMethods.remove(pid)
             guard let observer = self?.observers.removeValue(forKey: pid) else { return }
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
         }
         CFRunLoopWakeUp(loop)
     }
 
-    /// 窗口事件：对输入法/辅助浮窗直接零周转上抬，并安排完整扫描与大窗口让位。
+    /// 输入法打字时候选框每个字都在动，这些事件只量一下位置就放过；是伸进应用栏的语音条才挪、才补扫，也不惊动大窗口让位。
+    private func inputWindowEvent(pid: pid_t, element: SendableAXElement) {
+        queue.async { [self] in
+            guard !zones.isEmpty else { return }
+            AXUIElementSetMessagingTimeout(element.raw, 0.08)
+            guard let position = Self.position(element.raw), let size = Self.size(element.raw) else { return }
+            let frame = CGRect(x: position.x, y: CGDisplayBounds(CGMainDisplayID()).height - position.y - size.height, width: size.width, height: size.height)
+            guard let number = Self.windowNumber(element.raw), inputBarTarget(frame, window: number) != nil else { return }
+            fastLiftObservedElement(element, pid: pid)
+            activateBurstWindow()
+            scan()
+        }
+    }
+
+    private func inputBarTarget(_ frame: CGRect, window number: CGWindowID) -> CGPoint? {
+        if let spot = inputBarSpots[number], abs(spot - frame.minY) < 2 { return nil }
+        return DockWorkAreaGeometry.inputBarAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames)
+    }
+
+    /// 窗口事件：对辅助浮窗直接零周转上抬，并安排完整扫描与大窗口让位。
     fileprivate func windowEvent(pid: pid_t, element: SendableAXElement?) {
+        if observedInputMethods.contains(pid) {
+            if let element { inputWindowEvent(pid: pid, element: element) }
+            return
+        }
         let shouldForward: Bool = eventLock.withLock {
             if pid > 0 { pendingEventPIDs.insert(pid) }
             guard !forwardQueued else { return false }
@@ -254,10 +285,11 @@ final class DockFloatingAvoidance: @unchecked Sendable {
 
     /// 辅助功能回调直接交来的已上屏浮窗元素：仅对已确认在屏上的辅助浮窗直接挪开，避免触碰隐藏在 (0, 0) 的离屏宿主窗口。
     private func fastLiftObservedElement(_ wrapped: SendableAXElement, pid: pid_t) {
-        guard !zones.isEmpty, AXIsProcessTrusted(), !isSystem(pid), !isInputMethod(pid) else { return }
+        guard !zones.isEmpty, AXIsProcessTrusted(), !isSystem(pid) else { return }
         let element = wrapped.raw
+        // 输入法的事件先按位置认过是语音条，不等它进窗口列表，免得先在底下露一下再跳上去。
         guard let wid = Self.windowNumber(element),
-              onScreenWindows.contains(wid),
+              onScreenWindows.contains(wid) || isInputMethod(pid),
               isNonRegular(pid) || highLayers[wid] != nil else { return }
         AXUIElementSetMessagingTimeout(element, 0.08)
         guard Self.hasAllowedWindowRole(element), !Self.isMinimized(element) else { return }
@@ -266,7 +298,8 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         let actual = CGRect(x: position.x, y: primaryHeight - position.y - size.height, width: size.width, height: size.height)
         guard !alreadyHonorsNativeReservation(pid: pid, frame: actual),
               !Self.isUserDragging(near: actual, primaryHeight: primaryHeight),
-              let target = adjustment(actual, element: element, layer: highLayers[wid] ?? 0) else { return }
+              let target = isInputMethod(pid) ? inputBarTarget(actual, window: wid)
+                  : adjustment(actual, element: element, layer: highLayers[wid] ?? 0) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         var state = tracked[wid] ?? Tracked()
         if DockWorkAreaGeometry.countsAsFloatingFight(movedFrom: state.movedFrom, movedAt: state.movedAt, current: actual, now: now) {
@@ -284,6 +317,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
               AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success else { return }
         elementCache[wid] = element
         elementOwner[wid] = pid
+        if isInputMethod(pid) { inputBarSpots[wid] = target.y }
         state.movedAt = now
         state.movedFrom = actual
         state.failures = 0
@@ -309,8 +343,11 @@ final class DockFloatingAvoidance: @unchecked Sendable {
             let isHighLayer = info.layer > 0
             highLayers[number] = isHighLayer ? info.layer : nil
             let frame = CGRect(x: info.bounds.minX, y: primaryHeight - info.bounds.maxY, width: info.bounds.width, height: info.bounds.height)
-            guard !isSystem(pid), !isInputMethod(pid) else { continue }
-            guard let target = DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames, allowsTall: isHighLayer) else {
+            guard !isSystem(pid) else { continue }
+            let isInput = isInputMethod(pid)
+            if isInput, !isHighLayer { continue }
+            guard let target = isInput ? inputBarTarget(frame, window: number)
+                : DockWorkAreaGeometry.floatingAdjustment(frame, zones: zones, allScreenFrames: allScreenFrames, allowsTall: isHighLayer) else {
                 if var settled = tracked[number], let movedAt = settled.movedAt, now - movedAt >= 0.35, settled.fights > 0 {
                     settled.fights = 0
                     tracked[number] = settled
@@ -451,7 +488,7 @@ final class DockFloatingAvoidance: @unchecked Sendable {
             launched = value
         }
         guard let launched, launched > settled else { return false }
-        let shadowAllowance: CGFloat = 36
+        let shadowAllowance = DockWorkAreaGeometry.inputBarShadow
         switch zone.position {
         case .bottom: return frame.minY >= zone.reservedFrame.maxY - shadowAllowance
         case .left:   return frame.minX >= zone.reservedFrame.maxX - shadowAllowance
@@ -524,11 +561,13 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         let actual = CGRect(x: position.x, y: primaryHeight - position.y - size.height, width: size.width, height: size.height)
         let destination: CGPoint
         let targetHeight: CGFloat
+        let isInput = isInputMethod(pid)
         if layer > 0 {
             if alreadyHonorsNativeReservation(pid: pid, frame: actual) { return .moved }
             // 高层级浮窗（如微信语音输入胶囊）不会做最小化神灯缩略动画，但会在 60Hz 宽度展开动画中与快照差几像素：
             // 直接按实时 AX 几何现算目标位置，展开动画途中也始终保持在应用栏上方。
-            guard let liveTarget = adjustment(actual, element: element, layer: layer) else {
+            guard let liveTarget = isInput ? inputBarTarget(actual, window: number) : adjustment(actual, element: element, layer: layer) else {
+                if isInput { return .moved }
                 // 快照里要挪、实时看已经在外面的算挪好；用户自己置顶的大窗口不挪，记下来免得反复问。
                 return DockWorkAreaGeometry.floatingAdjustment(actual, zones: zones, allScreenFrames: allScreenFrames, allowsTall: true) == nil ? .moved : .failed
             }
@@ -546,7 +585,9 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         guard let value = AXValueCreate(.cgPoint, &point),
               AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success,
               let moved = Self.position(element) else { return .failed }
-        return abs(moved.x - point.x) < 4 && abs(moved.y - point.y) < 4 ? .moved : .failed
+        guard abs(moved.x - point.x) < 4, abs(moved.y - point.y) < 4 else { return .failed }
+        if isInput { inputBarSpots[number] = destination.y }
+        return .moved
     }
 
     private static func findWindowElement(app: AXUIElement, number: CGWindowID) -> AXUIElement? {

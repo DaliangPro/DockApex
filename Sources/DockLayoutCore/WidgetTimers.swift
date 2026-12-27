@@ -82,11 +82,11 @@ enum WidgetClockText {
         return which + "，" + (minutes < 0 ? "早 " : "晚 ") + (hours > 0 ? "\(hours) 小时" : "") + (hours > 0 && rest > 0 ? " " : "") + (rest > 0 ? "\(rest) 分" : "")
     }
 
-    /// 一天里的位置：时针转过的圈数、分针转过的圈数，和是不是白天（6 点到 18 点）。
+    /// 一天里的位置：时针转过的圈数、分针转过的圈数，和是不是白天（6～19 点）。
     static func dial(zone: TimeZone, at now: Date) -> (hour: Double, minute: Double, isDay: Bool) {
         let day = (now.timeIntervalSince1970 + Double(zone.secondsFromGMT(for: now))).truncatingRemainder(dividingBy: 86400)
         let minutes = (day / 60).rounded(.down), hour = minutes / 60
-        return ((hour / 12).truncatingRemainder(dividingBy: 1), (minutes / 60).truncatingRemainder(dividingBy: 1), hour >= 6 && hour < 18)
+        return ((hour / 12).truncatingRemainder(dividingBy: 1), (minutes / 60).truncatingRemainder(dividingBy: 1), (6..<19).contains(hour))
     }
 }
 

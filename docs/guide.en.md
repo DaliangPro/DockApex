@@ -78,7 +78,7 @@ Rest the pointer on a running app and thumbnails of its windows pop up, minimize
 - **Quick Controls**: shows keep awake, dark mode, desktop icons and lock screen at a glance. Click it to open the panel and switch them there; the panel adds Night Shift, the screen saver and how long to stay awake.
 - **Sound**: scroll over it to change the volume; the panel mutes and switches output and input devices.
 - **Weather**: current conditions, with hourly and daily forecasts in the panel. Up to 6 cities; swipe to switch between them. Updated every half hour.
-- **Clock**: a clock face, or the time and date; the panel shows up to 6 cities.
+- **Clock**: the time in large digits on white, with a line below for the weekday (in red) and the date; the panel shows up to 6 cities.
 - **Timer**: click to start or pause; right-click for 5, 10 or 25 minutes, a custom length or a stopwatch. It stops when you quit DockApex.
 - **Device Battery**: battery levels of headphones, mice, keyboards and other accessories, as reported by the system. Hidden when nothing is connected.
 - **Countdown**: days left until dates that matter, up to 10, optionally repeating every year.
@@ -90,7 +90,7 @@ Rest the pointer on a running app and thumbnails of its windows pop up, minimize
 
 ## Windows stay clear of the bar
 
-Once the system Dock is hidden, apps that are already running assume there's no Dock at the bottom and stretch their windows all the way down. DockApex shortens filled, tiled or overlapping windows so they end outside the bar (or narrows them when the bar is on the left or right); a large window that reaches under the bar is moved instead when there's room on the other side. Small floating bars from third-party apps (such as a voice-input bar) that reach into the bar are moved out of the way. Double-clicking a title bar to zoom still toggles between the original size and filled.
+Once the system Dock is hidden, apps that are already running assume there's no Dock at the bottom and stretch their windows all the way down. DockApex shortens filled, tiled or overlapping windows so they end outside the bar (or narrows them when the bar is on the left or right); a large window that reaches under the bar is moved instead when there's room on the other side. Small floating bars from third-party apps (such as a voice-input bar) that reach into the bar are moved out of the way, and so are the voice bars of input methods. Double-clicking a title bar to zoom still toggles between the original size and filled.
 
 None of this happens when auto-hide is on or when an app is full screen on that display. When you quit DockApex, shortened windows go back to their original size; floating bars that were moved stay where they are.
 

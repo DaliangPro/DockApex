@@ -4,8 +4,10 @@ import AppKit
 @MainActor
 enum DockWidgetTile {
     static let canvas: CGFloat = 37
-    /// 与 App 图标对齐的方块：图标在 1 格画布里四周约留 9.8% 的空（macOS 图标网格 824/1024）。不取整，否则明显矮一圈。
-    static let face = CGRect(x: 3.615, y: 3.615, width: 29.77, height: 29.77)
+    /// 与 App 图标对齐的方块。栏上用的是系统图标 128 像素那档，外形占 104 像素，比 1024 那档的 824 略大；按 824 算会矮 0.3 点。
+    static let face = CGRect(x: canvas * 12 / 128, y: canvas * 12 / 128, width: canvas * 104 / 128, height: canvas * 104 / 128)
+    /// 这个方块的圆角（连续曲线）。
+    static let corner: CGFloat = 7.7
 
     static func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> NSColor {
         NSColor(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: alpha)
@@ -82,19 +84,19 @@ extension DockWidgetTile {
     /// 篮子里探出几张。
     static func trayCapacity(span: Int) -> Int { span > 1 ? 4 : 2 }
 
-    /// 每张的位置（左下为原点）和倾斜角度，下沿都藏到篮沿缺口后面；从后往前、从左往右；最新的在最右、压在最前。
+    /// 每张的位置（左下为原点）和倾斜角度，下沿都藏到篮沿缺口后面，最高的一张顶到与 App 图标上沿齐平；从后往前、从左往右；最新的在最右、压在最前。
     private static func paperSlots(count: Int, wide: Bool) -> [(rect: CGRect, angle: CGFloat, pivot: CGPoint)] {
         guard wide else {
             // 只有一张时放正中，两张时靠右压住后面那张。
             let x: CGFloat = count > 1 ? 14.6 : 10
-            let front = (CGRect(x: x, y: 10.4, width: 17, height: 18), count > 1 ? CGFloat(-6) : -3, CGPoint(x: x + 9.4, y: 17))
-            return count > 1 ? [(CGRect(x: 6.6, y: 9.6, width: 14, height: 21), 7, CGPoint(x: 13, y: 17)), front] : [front]
+            let front = (CGRect(x: x, y: 10.4, width: 17, height: count > 1 ? 20.4 : 22.85), count > 1 ? CGFloat(-6) : -3, CGPoint(x: x + 9.4, y: 17))
+            return count > 1 ? [(CGRect(x: 6.6, y: 9.6, width: 14, height: 23.4), 7, CGPoint(x: 13, y: 17)), front] : [front]
         }
         let slots: [(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = switch count {
-        case 1: [(29.5, 9.9, 17, 20.5, 3)]
-        case 2: [(19, 9.9, 15.6, 21.5, 5), (39, 9.9, 17, 20.1, -5)]
-        case 3: [(11, 9.9, 15.4, 20.5, 6), (29.4, 9.9, 15.6, 22.1, -3), (48, 9.9, 17, 19.9, -6)]
-        default: [(7.6, 9.9, 15, 20.5, 6), (22, 9.9, 15.4, 22.3, -4), (36, 9.9, 16, 19.5, 4), (51.4, 9.9, 17, 20.1, -6)]
+        case 1: [(29.5, 9.9, 17, 23.4, 3)]
+        case 2: [(19, 9.9, 15.6, 23.2, 5), (39, 9.9, 17, 21.8, -5)]
+        case 3: [(11, 9.9, 15.4, 21.8, 6), (29.4, 9.9, 15.6, 23.4, -3), (48, 9.9, 17, 21.2, -6)]
+        default: [(7.6, 9.9, 15, 21.5, 6), (22, 9.9, 15.4, 23.3, -4), (36, 9.9, 16, 20.5, 4), (51.4, 9.9, 17, 21.1, -6)]
         }
         return slots.map { x, y, width, height, angle in
             let rect = CGRect(x: x, y: y, width: width, height: height)
@@ -148,10 +150,10 @@ extension DockWidgetTile {
     }
     private static func lip(_ rim: CGPath, right: CGFloat) -> CGPath {
         let path = CGMutablePath(); path.addPath(rim)
-        path.addLine(to: CGPoint(x: right, y: 7))
-        path.addQuadCurve(to: CGPoint(x: right - 3.3, y: 3.7), control: CGPoint(x: right, y: 3.7))
-        path.addLine(to: CGPoint(x: 6.9, y: 3.7))
-        path.addQuadCurve(to: CGPoint(x: 3.6, y: 7), control: CGPoint(x: 3.6, y: 3.7))
+        path.addLine(to: CGPoint(x: right, y: 6.87))
+        path.addQuadCurve(to: CGPoint(x: right - 3.3, y: 3.57), control: CGPoint(x: right, y: 3.57))
+        path.addLine(to: CGPoint(x: 6.9, y: 3.57))
+        path.addQuadCurve(to: CGPoint(x: 3.6, y: 6.87), control: CGPoint(x: 3.6, y: 3.57))
         path.closeSubpath()
         return path
     }

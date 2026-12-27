@@ -29,13 +29,13 @@ extension DockWidgetTile {
         CGRect(x: face.minX, y: face.minY, width: rect.width * canvas / rect.height - face.minX * 2, height: face.height)
     }
     /// 系统 App 图标的轮廓：连续曲线，直边是慢慢弯进圆角的，不是接一段圆弧。半径按 App Store 图标的轮廓拟合。
-    static func contour(_ box: CGRect, _ radius: CGFloat = 7.8) -> CGPath {
+    static func contour(_ box: CGRect, _ radius: CGFloat = corner) -> CGPath {
         RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: box).cgPath
     }
     /// 系统 App 图标的边缘，按自带图标逐像素量出：上下沿各一道 0.33 宽的亮边，从外往里减弱，顺着圆角渐隐，到侧边反过来略暗。
     /// 亮边是在底色上加亮，不是盖白：蓝底的边是更亮的蓝，不会像描了一圈白线。
     /// 面板上的大块也用它：radius 是那块的圆角，scale 是边的粗细倍数，flipped 说明原点在左上。
-    static func rim(_ context: CGContext, _ box: CGRect, _ whole: CGRect, radius: CGFloat = 7.8, scale: CGFloat = 1, flipped: Bool = false) {
+    static func rim(_ context: CGContext, _ box: CGRect, _ whole: CGRect, radius: CGFloat = corner, scale: CGFloat = 1, flipped: Bool = false) {
         let top = flipped ? box.minY : box.maxY, bottom = flipped ? box.maxY : box.minY
         let light: [(CGFloat, CGFloat)] = [(0, 0.42), (0.012, 0.32), (0.05, 0.17), (0.1, 0.1), (0.2, 0.04), (0.29, 0), (0.71, 0), (0.8, 0.05), (0.9, 0.11), (0.95, 0.16), (0.988, 0.24), (1, 0.3)]
         let shade: [(CGFloat, CGFloat)] = [(0.22, 0), (0.36, 0.05), (0.5, 0.07), (0.64, 0.05), (0.78, 0)]

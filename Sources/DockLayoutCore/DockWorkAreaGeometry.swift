@@ -132,6 +132,24 @@ enum DockWorkAreaGeometry {
         return nil
     }
 
+    /// 输入法窗口底部常带一圈透明阴影，最多这么高；伸进占位的只是它时不算盖住。
+    static let inputBarShadow: CGFloat = 36
+
+    /// 输入法的语音条该挪到哪里：只认左右居中、伸进底部应用栏的。打字的候选框跟着光标走、状态图标在角上，都不动。
+    /// 按占位厚度整体上移，和它自己拿到占位时摆的位置一样（向下的阴影仍留在占位里）。
+    static func inputBarAdjustment(_ frame: CGRect, zones: [DockWorkAreaZone], allScreenFrames: [CGRect] = []) -> CGPoint? {
+        guard frame.width >= 1, frame.height >= 1,
+              [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite) else { return nil }
+        for zone in zones where zone.position == .bottom {
+            let reserved = zone.reservedFrame, zoneArea = intersectionArea(frame, zone.screenFrame)
+            guard abs(frame.midX - zone.screenFrame.midX) <= 1.5, frame.intersects(reserved), frame.minY < reserved.maxY - 1,
+                  zoneArea >= frame.width * frame.height * 0.25, frame.height <= zone.usableFrame.height * 0.35,
+                  belongsToZoneAtDisplaySeam(frame, zone: zone, zoneArea: zoneArea, allScreenFrames: allScreenFrames) else { continue }
+            return CGPoint(x: frame.minX, y: max(frame.minY + reserved.height, reserved.maxY - inputBarShadow))
+        }
+        return nil
+    }
+
     /// 整扇窗口都在屏内，并且挪开一个占位厚度后仍在可用区里。
     private static func fitsAfterFullShift(_ frame: CGRect, zone: DockWorkAreaZone, tolerance: CGFloat = 2) -> Bool {
         let screen = zone.screenFrame.insetBy(dx: -tolerance, dy: -tolerance), usable = zone.usableFrame, reserved = zone.reservedFrame

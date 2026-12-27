@@ -1,6 +1,6 @@
 import AppKit
 
-/// 时钟：小号是钟面，中号是时间和日期；单击展开，看其他城市几点。排第一的城市显示在栏上，不是本机的写出城市名。12 还是 24 小时制跟系统设置走。
+/// 时钟：白底，上面大的时间，下面一行小字，只有星期是红的；小号写星期和几号，中号写全日期。单击展开，看其他城市几点。排第一的城市显示在栏上，哪个城市都不写名字，看面板里亮着的那一行。12 还是 24 小时制跟系统设置走。
 @MainActor
 final class ClockWidget: DockWidget {
     var module: ShelfModule { didSet { if module.places != oldValue.places { panelView?.reload() } } }
@@ -50,8 +50,8 @@ final class ClockWidget: DockWidget {
         format.dateFormat = !twelve ? "HH:mm" : half ? "ah:mm" : "h:mm"
         return format.string(from: date)
     }
-    static func day(_ date: Date, zone: TimeZone = .current, full: Bool) -> String {
-        let format = DateFormatter(); format.locale = Locale(identifier: "zh_CN"); format.timeZone = zone; format.dateFormat = full ? "M月d日，EEEE" : "M月d日 EEE"
+    static func day(_ date: Date, zone: TimeZone = .current, format pattern: String = "M月d日，EEEE") -> String {
+        let format = DateFormatter(); format.locale = Locale(identifier: "zh_CN"); format.timeZone = zone; format.dateFormat = pattern
         return format.string(from: date)
     }
 
@@ -66,7 +66,7 @@ final class ClockWidget: DockWidget {
     /// 栏上显示的那个。
     var shown: Spot { spots.first ?? Spot(place: .here, name: PlaceDirectory.cityName(.current), zone: .current) }
 
-    var summary: String { let shown = shown; return (shown.isHome ? "" : shown.name + " ") + Self.day(now(), zone: shown.zone, full: true) + " " + Self.time(now(), zone: shown.zone, half: true) }
+    var summary: String { let shown = shown; return Self.day(now(), zone: shown.zone) + " " + Self.time(now(), zone: shown.zone, half: true) }
     func activate(unit: CGPoint?, span: Int) -> Bool { true }
     var panelWidth: CGFloat? { 300 }
     func makePanelContent(width: CGFloat) -> NSView? {
@@ -109,28 +109,38 @@ final class ClockWidget: DockWidget {
     /// 本机不算在内。
     var canAdd: Bool { (module.places ?? []).count { $0.timeZone != nil } < Self.maxPlaces }
 
-    func draw(in rect: CGRect, span: Int, base: CGFloat) { let shown = shown; Self.draw(now(), in: rect, span: span, zone: shown.zone, city: shown.isHome ? nil : shown.name) }
+    func draw(in rect: CGRect, span: Int, base: CGFloat) { let shown = shown; Self.draw(now(), in: rect, span: span, zone: shown.zone) }
     /// 设置里卡片上的样例：12 月 23 日 16:54。
     static var sampleDate: Date { Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 16, minute: 54)) ?? Date() }
 
-    private static func width(_ text: String, _ size: CGFloat) -> CGFloat { (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: .semibold)]).width.rounded(.up) }
-    static func draw(_ date: Date, in rect: CGRect, span: Int, zone: TimeZone = .current, city: String? = nil, twelve: Bool = usesTwelveHours()) {
+    /// 大小、颜色和字距照对标量出来：时间的字高约占整块的 36%，小字 13%，深蓝黑配灰。
+    static func draw(_ date: Date, in rect: CGRect, span: Int, zone: TimeZone = .current, twelve: Bool = usesTwelveHours()) {
         typealias Tile = DockWidgetTile
-        Tile.shell(in: rect) { context, box, dark in
-            guard span > 1 else {
-                let turn = WidgetClockText.dial(zone: zone, at: date)
-                Tile.dial(context, center: CGPoint(x: box.midX, y: box.midY + (city == nil ? 0 : 4)), radius: city == nil ? 12.4 : 8.8, hour: turn.hour, minute: turn.minute,
-                          ink: Tile.rgb(dark ? 0xF2F4F8 : 0x1B2330), plate: Tile.rgb(dark ? 0x4B4E55 : 0xE9EBEF))
-                // 名字长的缩小一点，尽量写全。
-                if let city { Tile.text(context, city, max(4, min(5.4, 5.4 * (box.width - 4) / width(city, 5.4))), .semibold, Tile.rgb(dark ? 0xF5F6FA : 0x18212E).withAlphaComponent(0.85), x: box.midX, y: box.minY + 2, anchor: 0.5, limit: box.width - 4) }
-                return
+        let dark = DockWidgetDrawing.isDark, wide = span > 1
+        let ink = Tile.rgb(dark ? 0xF3F6FA : 0x1D2F40), soft = Tile.rgb(dark ? 0xA7B0BC : 0x586570), red = Tile.rgb(dark ? 0xFF5147 : 0xFF3B30)
+        Tile.flat(in: rect, fill: dark ? Tile.paper(dark: true) : [Tile.rgb(0xFCFDFE), Tile.rgb(0xF4F6F8)]) { context, box, _ in
+            context.textMatrix = .identity
+            // 时、分按字形的真实外框排，冒号自己画：字体自带的冒号偏低。
+            let cap: CGFloat = wide ? 11.2 : 6.3, dot: CGFloat = wide ? 1.3 : 0.76, gap: CGFloat = wide ? 1.5 : 0.85, middle = box.maxY - (wide ? 11.2 : 11.6)
+            let digits = time(date, zone: zone, twelve: twelve).split(separator: ":").map { part in
+                let line = CTLineCreateWithAttributedString(NSAttributedString(string: String(part), attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: cap / 0.705, weight: .bold), .foregroundColor: ink]))
+                return (line: line, bounds: CTLineGetBoundsWithOptions(line, .useGlyphPathBounds))
             }
-            let ink = Tile.rgb(dark ? 0xF5F6FA : 0x18212E)
-            Tile.text(context, time(date, zone: zone, twelve: twelve), 14.5, .bold, ink, x: box.midX, y: box.midY - 1.6, anchor: 0.5, digits: true)
-            // 名字长、写不下时省掉星期。
-            let whole = day(date, zone: zone, full: false), named = city.map { $0 + " " + whole } ?? whole, room = box.width - 6
-            let line = city != nil && width(named, 5.8) > room ? named.split(separator: " ").dropLast().joined(separator: " ") : named
-            Tile.text(context, line, max(4.6, min(5.8, 5.8 * room / width(line, 5.8))), .semibold, ink.withAlphaComponent(0.66), x: box.midX, y: box.minY + 3.4, anchor: 0.5, limit: box.width - 6)
+            var x = box.midX - (digits.reduce(0) { $0 + $1.bounds.width } + 2 * (gap + dot)) / 2
+            for (index, part) in digits.enumerated() {
+                context.textPosition = CGPoint(x: x - part.bounds.minX, y: middle - cap / 2); CTLineDraw(part.line, context)
+                x += part.bounds.width + gap
+                guard index == 0 else { break }
+                context.setFillColor(ink.cgColor)
+                for y in [middle + cap * 0.235, middle - cap * 0.235] { context.fillEllipse(in: CGRect(x: x, y: y - dot, width: dot * 2, height: dot * 2)) }
+                x += dot * 2 + gap
+            }
+            let size: CGFloat = 5.3, kern: CGFloat = wide ? 0.45 : 0.3, note = NSMutableAttributedString()
+            for (string, color) in [(day(date, zone: zone, format: "EEE"), red), (day(date, zone: zone, format: wide ? " M月d日" : " d"), soft)] {
+                note.append(NSAttributedString(string: string, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold), .foregroundColor: color, .kern: kern]))
+            }
+            let line = CTLineCreateWithAttributedString(note), width = CTLineGetTypographicBounds(line, nil, nil, nil) - Double(kern)
+            context.textPosition = CGPoint(x: box.midX - width / 2, y: box.maxY - (wide ? 23 : 21.6) - size * 0.36); CTLineDraw(line, context)
         }
     }
 }
@@ -161,7 +171,7 @@ final class ClockPanelView: WidgetPanelView {
         guard let shown = spots.first else { return 40 }
         dial(CGPoint(x: width / 2, y: 58), 56, shown.zone, now, fine: true)
         text(ClockWidget.time(now, zone: shown.zone, half: true), 34, .semibold, x: width / 2, middle: 142, anchor: 0.5, digits: true)
-        text((shown.isHome ? "" : shown.name + "，") + ClockWidget.day(now, zone: shown.zone, full: true), 12, .regular, GlassInk.secondary, x: width / 2, middle: 170, anchor: 0.5)
+        text(ClockWidget.day(now, zone: shown.zone), 12, .regular, GlassInk.secondary, x: width / 2, middle: 170, anchor: 0.5)
         var y: CGFloat = 190
         text("城市", 13, .semibold, x: 0, middle: y + 12)
         if widget.canAdd { roundButton("add", "plus", label: "加一个城市", CGRect(x: width - 24, y: y, width: 24, height: 24)) { [weak self] in self?.pick() } }

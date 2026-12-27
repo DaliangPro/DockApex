@@ -60,6 +60,9 @@ final class SystemStatusSampler: @unchecked Sendable {
 
     func setCountsMemory(_ on: Bool) { queue.async { self.countsMemory = on } }
 
+    /// 当场统计一遍各 App 的内存（几毫秒），展开面板前用。
+    func memoryNow() -> [SystemStatusSample.MemoryApp] { queue.sync { readTopMemory() } }
+
     /// 改采样间隔；0 表示停止。
     func setInterval(_ seconds: TimeInterval) {
         queue.async { [self] in
@@ -234,11 +237,23 @@ final class SystemStatusWidget: DockWidget {
     }
 
     private func updateApplications() {
-        sampler?.setApplications(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map(\.processIdentifier))
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        sampler?.setApplications(apps.map(\.processIdentifier))
+        warmIcons(apps)
+    }
+
+    /// 图标第一次画要几十到一百多毫秒，先在后台备好，展开时和文字一起出来。
+    private func warmIcons(_ apps: [NSRunningApplication]) {
+        NSApp?.effectiveAppearance.performAsCurrentDrawingAppearance {
+            for path in apps.compactMap({ $0.bundleURL?.path }) { _ = DockWidgetIconCache.shared.icon(forFile: path) {} }
+        }
     }
 
     /// 收到一次读数；检查程序直接给假读数。
     func receive(_ sample: SystemStatusSample) {
+        var sample = sample
+        // 展开前一刻读的那次没有统计 App 内存，晚到时不能把已经列出来的清掉。
+        if sample.topMemory.isEmpty, panelView != nil, let listed = latest?.topMemory { sample.topMemory = listed }
         latest = sample
         let key = contentKey(sample)
         if key != drawnKey { drawnKey = key; onContentChange?() }
@@ -280,6 +295,8 @@ final class SystemStatusWidget: DockWidget {
     func makePanelContent(width: CGFloat) -> NSView? {
         let view = SystemStatusPanelView(width: width, display: display)
         view.onHeightChange = { [weak self] in self?.onPanelContentChange?() }
+        // 平时不统计 App 内存；先统计好再展开，面板一次就是完整的高度，不会弹出后又撑大。
+        if display == .memory, let sampler { latest?.topMemory = sampler.memoryNow() }
         if let latest { view.update(latest) }
         panelView = view
         return view
@@ -465,7 +482,7 @@ struct Pond {
     init(size: CGSize) {
         self.size = size; u = size.height / DockWidgetTile.canvas
         box = DockWidgetTile.flatBox(in: CGRect(origin: .zero, size: size)).applying(CGAffineTransform(scaleX: u, y: u))
-        contour = DockWidgetTile.contour(box, 7.8 * u)
+        contour = DockWidgetTile.contour(box, DockWidgetTile.corner * u)
     }
     init(slab size: CGSize) {
         self.size = size; u = 4

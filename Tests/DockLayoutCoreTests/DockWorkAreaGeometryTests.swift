@@ -358,3 +358,23 @@ func tallFloatingWindows() {
     #expect(DockWorkAreaGeometry.floatingAdjustment(CGRect(x: 0, y: 300, width: 400, height: 800), zones: left, allowsTall: true) == CGPoint(x: 57, y: 300))
     #expect(DockWorkAreaGeometry.floatingAdjustment(CGRect(x: 2160, y: 300, width: 400, height: 800), zones: right, allowsTall: true) == CGPoint(x: 2103, y: 300))
 }
+
+@Test("输入法的语音条上移一个占位厚度，候选框和状态图标不动")
+func inputMethodBars() {
+    let lg = CGRect(x: 0, y: 0, width: 2560, height: 1440), builtIn = CGRect(x: 252, y: -1329, width: 2056, height: 1329)
+    func zone(_ name: String, _ screen: CGRect) -> DockWorkAreaZone {
+        DockWorkAreaZone(displayUUID: name, screenFrame: screen, usableFrame: CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: screen.height - 30),
+                         reservedFrame: CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: 57), position: .bottom)
+    }
+    let zones = [zone("LG", lg), zone("内建屏", builtIn)]
+    func moved(_ frame: CGRect) -> CGPoint? { DockWorkAreaGeometry.inputBarAdjustment(frame, zones: zones, allScreenFrames: [lg, builtIn]) }
+    // 微信输入法的语音条：200×130，底部 30 点是透明阴影，没拿到占位时伸到屏幕外。
+    #expect(moved(CGRect(x: 1180, y: -30, width: 200, height: 130)) == CGPoint(x: 1180, y: 27))
+    #expect(moved(CGRect(x: 1180, y: -1359, width: 200, height: 130)) == CGPoint(x: 1180, y: -1302))
+    #expect(moved(CGRect(x: 1130, y: 0, width: 300, height: 60)) == CGPoint(x: 1130, y: 57))
+    #expect(moved(CGRect(x: 1180, y: 57, width: 200, height: 130)) == nil)
+    // 候选框跟着光标，不在正中；状态图标在右下角。
+    #expect(moved(CGRect(x: 812, y: 20, width: 510, height: 32)) == nil)
+    #expect(moved(CGRect(x: 2514, y: 10, width: 36, height: 36)) == nil)
+    #expect(moved(lg) == nil)
+}

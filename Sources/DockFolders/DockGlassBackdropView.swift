@@ -650,7 +650,7 @@ final class DockGlassDentLayers {
 }
 
 /// 盖在长出部分上的一层，形状与玻璃相同，贴着应用栏上沿渐隐或渐显，看不出分界。
-/// mirror：应用栏玻璃以上沿为镜面翻上去，32 点内化开；取的是已经上过色的玻璃，不再重复上色。
+/// mirror：应用栏玻璃以上沿为镜面翻上去，先整段盖住再化开；取的是已经上过色的玻璃，不再重复上色。
 /// tone：对下面已画好的玻璃只调亮度，往上慢慢显出（菜单 100 点、面板 36 点），不模糊、不加底色。
 @MainActor
 final class DockGlassGrownOverlay {
@@ -687,12 +687,15 @@ final class DockGlassGrownOverlay {
         waist.fillColor = CGColor(gray: 0, alpha: 1)
         layer.mask = clip
         fade.colors = Self.ramp(from: kind == .mirror ? 1 : 0, to: kind == .mirror ? 0 : 1)
-        fade.startPoint = CGPoint(x: 0.5, y: 0); fade.actions = gradient
+        fade.actions = gradient
         clip.mask = fade
         for item in [layer, source, clip, column, left, right, tower, step, waist] { item.actions = actions }
         layer.actions = actions.merging(["instanceTransform": NSNull()]) { first, _ in first }
     }
 
+    /// 停在应用栏上沿的窗口，下边在上沿以上约 3 点，两角被肩上的折射弯起来，到约 14 点高才并进玻璃的边。
+    /// 这一段镜像要全盖住：一开始就变淡会透出一块带圆角的矩形（12-26）。往上再慢慢化开。
+    private static let mirrorHold: CGFloat = 16, mirrorFade: CGFloat = 30
     private static let steps = 12
     /// 两头都平缓的渐变。
     private static func ramp(from: Double, to: Double) -> [CGColor] {
@@ -708,8 +711,9 @@ final class DockGlassGrownOverlay {
             // 下边 14 点有圆角和折射，不取。
             let strip = max(8, shape.bar.height - 14)
             source.frame = CGRect(x: minX - frame.minX, y: top - strip, width: maxX - minX, height: strip)
-            // 复制变换以图层中心为原点：上沿不动，向上翻转。
-            replicator.instanceTransform = CATransform3DConcat(CATransform3DMakeScale(1, -1, 1), CATransform3DMakeTranslation(0, 2 * (top - frame.midY), 0))
+            // 复制变换以图层中心为原点：上沿不动，向上翻转；应用栏不够高时拉长一点，化开之前不断。
+            let stretch = max(1, (Self.mirrorHold + Self.mirrorFade) / strip)
+            replicator.instanceTransform = CATransform3DConcat(CATransform3DMakeScale(1, -stretch, 1), CATransform3DMakeTranslation(0, (1 + stretch) * (top - frame.midY), 0))
         }
         // 裁切层里横坐标与玻璃视图相同，纵坐标从应用栏上沿算起。
         clip.frame = CGRect(x: 0, y: top, width: frame.width, height: height); clip.bounds.origin = CGPoint(x: frame.minX, y: 0)
@@ -717,7 +721,9 @@ final class DockGlassGrownOverlay {
         if let area = shape.tower { tower.frame = area.offsetBy(dx: 0, dy: -top); tower.cornerRadius = shape.towerRadius }
         step.isHidden = shape.tower == nil
         if shape.tower != nil { step.path = shape.step.path(dy: -top) }
-        fade.frame = clip.bounds; fade.endPoint = CGPoint(x: 0.5, y: (kind == .mirror ? 32 : shape.toneSpan) / max(1, height))
+        let low = kind == .mirror ? Self.mirrorHold : 0, high = kind == .mirror ? low + Self.mirrorFade : shape.toneSpan
+        fade.frame = clip.bounds
+        fade.startPoint = CGPoint(x: 0.5, y: low / max(1, height)); fade.endPoint = CGPoint(x: 0.5, y: high / max(1, height))
         column.frame = shape.column.offsetBy(dx: 0, dy: -top)
         column.cornerRadius = shape.radius
         if shape.hasWaist {

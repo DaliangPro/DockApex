@@ -42,7 +42,7 @@ struct SystemWidgetsChecks {
     static func main() {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
-        quick(); sound(); weather(); cities(); swipe(); clock(); timer(); usage(); batteries(); days(); yearlyOff(); statusRelease(); ponds(); status(); disks(); settingsPage(); samples()
+        quick(); sound(); weather(); cities(); swipe(); clock(); timer(); usage(); batteries(); days(); yearlyOff(); statusRelease(); memoryPanelOpensWhole(); ponds(); status(); disks(); settingsPage(); samples()
         print("通过 \(checks) 项")
     }
 
@@ -340,7 +340,7 @@ struct SystemWidgetsChecks {
         check(zone(view, home)?.isOn == true && zone(view, "去掉\(home)") == nil, "栏上那个标出来")
         let before = widget.summary
         drag(view, "东京", onto: home)
-        check(widget.shown.name == "东京" && widget.spots[1].isHome && widget.summary != before && widget.summary.hasPrefix("东京 "), "把东京拖到最前，栏上换成东京")
+        check(widget.shown.name == "东京" && widget.spots[1].isHome && widget.summary != before && !widget.summary.contains("东京"), "把东京拖到最前，栏上换成东京的时间，不写城市名")
         check(widget.menuItems().filter { $0.state == .on }.map(\.title) == ["东京"], "右键勾着栏上那个")
         choose(widget.menuItems().first { $0.title == home }!); check(widget.shown.isHome && widget.summary == before, "右键换回本机")
         hover(view, home); check(zone(view, "去掉\(home)") == nil, "本机不能去掉")
@@ -529,6 +529,29 @@ struct SystemWidgetsChecks {
         }
         spin(0.3)
         check(removed == nil, "移除后释放，不再采样")
+    }
+
+    /// 内存面板一展开就是完整的：列表、高度、图标都齐，后面更新数字时高度不变。用真实读数，只读不改。
+    static func memoryPanelOpensWhole() {
+        var module = ShelfModule(kind: ShelfModule.systemStatus, span: 1); module.display = SystemStatusWidget.Display.memory.rawValue
+        let widget = SystemStatusWidget(module: module)
+        spin(1)
+        var resized = 0; widget.onPanelContentChange = { resized += 1 }
+        let started = ProcessInfo.processInfo.systemUptime
+        let view = widget.makePanelContent(width: 272) as! SystemStatusPanelView
+        let cost = (ProcessInfo.processInfo.systemUptime - started) * 1000, height = view.fittingSize.height, count = view.list.entries.count
+        print(String(format: "内存面板准备 %.1f 毫秒，%d 个 App，高 %.0f", cost, count, height))
+        check(count > 0 && !view.scroll.isHidden, "第一下就有 App 占用")
+        check(cost < 100, "准备得够快，点了不觉得慢")
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            check(view.list.entries.allSatisfy { $0.app.bundleURL.map { DockWidgetIconCache.shared.icon(forFile: $0.path) {} != nil } ?? true }, "图标已经备好")
+        }
+        let window = host(view)
+        widget.receive(SystemStatusSample(time: 1, cpu: 0.2, memoryUsed: 1, memoryTotal: 2, downloadPerSecond: 0, uploadPerSecond: 0, topApps: []))
+        check(view.list.entries.count == count, "展开前那次读数晚到，列表不会被清掉")
+        widget.panelVisibilityChanged(true); spin(2.5); widget.panelVisibilityChanged(false)
+        check(resized == 0 && view.fittingSize.height == height, "展开后高度不再变")
+        window.close()
     }
 
     // MARK: 日期倒计时

@@ -140,7 +140,7 @@ final class DiskWidget: DockWidget {
         ?? NSImage(systemSymbolName: "externaldrive.fill", accessibilityDescription: nil)
 
     static func drawIcon(in rect: CGRect) {
-        icon?.draw(in: rect.insetBy(dx: rect.width * 0.02, dy: rect.height * 0.02), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+        icon?.draw(in: rect.insetBy(dx: rect.width * 0.0235, dy: rect.height * 0.0235), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
                    hints: [.interpolation: NSImageInterpolation.high.rawValue])
     }
 }

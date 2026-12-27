@@ -83,3 +83,13 @@ private func after(_ seconds: TimeInterval) -> Date { start.addingTimeInterval(s
     #expect(VolumeScroll.step(deltaY: -40, precise: true, inverted: true) == 0.1)
     #expect(VolumeScroll.step(deltaY: -40, precise: true, inverted: false) == -0.1)
 }
+
+@Test("日月图标按那个城市的当地时间：6 点到 19 点是太阳")
+func clockDaylight() throws {
+    let tokyo = try #require(TimeZone(identifier: "Asia/Tokyo")), midnight = Date(timeIntervalSince1970: 1_798_124_400) // 东京 12 月 25 日 0:00
+    for (hour, isDay) in [(0, false), (5.98, false), (6, true), (12, true), (18.98, true), (19, false), (23.98, false)] {
+        #expect(WidgetClockText.dial(zone: tokyo, at: midnight.addingTimeInterval(hour * 3600)).isDay == isDay, "\(hour) 点")
+    }
+    // 同一刻，洛杉矶晚 17 小时。
+    #expect(!WidgetClockText.dial(zone: try #require(TimeZone(identifier: "America/Los_Angeles")), at: midnight.addingTimeInterval(12 * 3600)).isDay)
+}
