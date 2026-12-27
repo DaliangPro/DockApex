@@ -1472,7 +1472,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 刚关掉提醒：正挂着的收起来。只在关掉的那一下做，关着时“测试”仍能弹。
         if hadAgentNotices != showsAgentNotices {
             hadAgentNotices = showsAgentNotices
-            if !hadAgentNotices { notices.remove { $0.kind == .agent } }
+            if !hadAgentNotices { notices.remove { $0.kind == .agent && !$0.isPreview } }
         }
         var items = configuration.items
         let containedApps = configuration.items.flatMap { configuration.apps(for: $0.id) }
@@ -1837,7 +1837,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else { openItem(notice.anchorID, point: .zero) }
         case .timer: (widgets.widget(for: notice.anchorID) as? TimerWidget)?.stopRinging()
         case .agent:
-            guard let url = notice.application else { return }
+            guard !notice.isPreview, let url = notice.application else { return }
             let options = NSWorkspace.OpenConfiguration(); options.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: options)
         }
@@ -1868,7 +1868,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 设置里的“测试”：从这一家自己的 App 图标上弹；它不在栏上就用第一个 App。开关关着也能看。
-    private func testAgentNotice(_ service: AIService) {
+    /// 弹出来一直挂着，nil 是收起；再点一次重新长出来，好反复看。
+    private func testAgentNotice(_ service: AIService?) {
+        notices.remove { $0.isPreview }
+        guard let service else { return }
         let apps = displayItems.flatMap { item -> [AppReference] in
             if case .app(let app) = item { [app] } else { store.configuration.apps(for: item.id) }
         }
@@ -1881,7 +1884,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let own = hosts.lazy.compactMap { host in apps.first { $0.bundleIdentifier == host } }.first
         guard let app = own ?? apps.first, let anchorID = barItemID(of: app),
               let finish = AgentFinish(["source": service.rawValue, "name": service.name, "host": app.bundleIdentifier ?? app.path, "title": "测试提示"]) else { return }
-        notices.add(.agent(finish, application: app.appURL, anchorID: anchorID))
+        notices.onPreviewChange = { [weak self] in self?.settings.model.isTestingAgentNotice = $0 }
+        notices.add(.agent(finish, application: app.appURL, anchorID: anchorID, isPreview: true))
     }
 
     /// 这个 App 在栏上的哪个图标里：自己的图标，或装着它的分组；栏上放的是启动它的 App 也算。
@@ -1897,7 +1901,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func agentSeen(host: String) {
-        notices.remove { notice in notice.kind == .agent && notice.application.flatMap { Bundle(url: $0)?.bundleIdentifier } == host }
+        notices.remove { notice in notice.kind == .agent && !notice.isPreview && notice.application.flatMap { Bundle(url: $0)?.bundleIdentifier } == host }
     }
 
     private func openWidget(_ id: String, byMenu: Bool = false) {

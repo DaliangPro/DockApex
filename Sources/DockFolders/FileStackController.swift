@@ -538,7 +538,6 @@ final class FileStackController: NSObject, NSTableViewDataSource, NSTableViewDel
             self.closeRowMenu()
             DockGrownMenu.perform(item)
         }
-        opening.grown.onHighlight = { [weak self] _ in self?.updateMenuRows() }
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         updateMenuRows()
         fitPanelToContents()
@@ -629,12 +628,11 @@ final class FileStackController: NSObject, NSTableViewDataSource, NSTableViewDel
         }
     }
 
-    /// 开着菜单的那一行保持选中的底色；指针移到菜单项上时换成淡底，强调色只留给那一项。
+    /// 开着菜单的那一行只铺淡底，看得出是哪一个；强调色只给指针停着的菜单项。合拢途中也是，免得闪一下强调色。
     private func updateMenuRows() {
-        let active = menus.active
         table?.enumerateAvailableRowViews { view, row in
             guard self.entries.indices.contains(row) else { return }
-            (view as? StackRowView)?.isQuiet = active?.key == self.entries[row].url.path && active?.grown.hasHighlight == true
+            (view as? StackRowView)?.isQuiet = self.menus.openings.contains { $0.key == self.entries[row].url.path }
         }
     }
 
@@ -690,7 +688,7 @@ final class FileStackController: NSObject, NSTableViewDataSource, NSTableViewDel
 @MainActor private final class StackRowView: NSTableRowView {
     /// 这一行本来的高度；上方撑开了菜单时，视图比它高，内容和底色都在最下面这一截。
     var lineHeight: CGFloat = 0
-    /// 正开着右键菜单、指针在菜单项上：底色换成淡的。
+    /// 正开着自己的右键菜单：底色换成淡的。
     var isQuiet = false { didSet { if oldValue != isQuiet { updateCells(); needsDisplay = true } } }
     override var isSelected: Bool { didSet { updateCells() } }
     private func updateCells() { for case let cell as StackCellView in subviews { cell.isOnAccent = isSelected && !isQuiet } }

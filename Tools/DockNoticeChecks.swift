@@ -61,6 +61,15 @@ struct DockNoticeChecks {
         place = .ready; at(71); at(100); check(controller.shown == timer, "能弹时长出来，一直挂着")
         controller.remove(timer.id); check(controller.shown == nil, "铃声停了就收回")
 
+        // 设置里的“测试”：一直挂着，点它只收起，设置里的“停止”跟着变。
+        var previews: [Bool] = []; controller.onPreviewChange = { previews.append($0) }
+        let preview = DockNotice.agent(AgentFinish(["source": "claude", "name": "Claude", "host": "x", "title": "测试提示"])!,
+                                       application: URL(fileURLWithPath: "/System/Applications/Notes.app"), anchorID: "a", isPreview: true)
+        at(110); controller.add(preview); at(400); check(controller.shown == preview && previews == [true], "测试的小条一直挂着")
+        controller.remove { $0.isPreview }; controller.add(preview); check(controller.shown == nil, "再点一次先收回")
+        at(401); check(controller.shown == preview && previews.last == true, "随后重新长出来")
+        controller.remove { $0.isPreview }; check(controller.shown == nil && previews.last == false, "点“停止”收起")
+
         // 计时器的铃声和提示。
         var clock = Date(timeIntervalSince1970: 1_000_000), rings: [Bool] = [], notices: [TimeInterval?] = []
         var module = ShelfModule(kind: "timer", span: 1); module.seconds = 60

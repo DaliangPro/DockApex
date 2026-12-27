@@ -36,7 +36,6 @@ final class DockGrownMenu {
     private var dwell = 0
     /// 展开或收起了子项，尺寸变了。
     var onResize: (() -> Void)?
-    var onHighlight: ((Bool) -> Void)? { didSet { list.onHighlight = onHighlight } }
 
     /// 伸出应用栏端头时放进留白的按钮。
     var endButtons: [GlassOptionButton] { (menu as? ShelfApplicationMenu)?.endButtons ?? [] }
@@ -241,7 +240,6 @@ final class DockGrownMenu {
         return true
     }
 
-    var hasHighlight: Bool { list.highlighted != nil }
     func highlightFirst() { list.highlighted = list.rows.first { $0.selectable && $0.parent == nil } }
 
     enum KeyResult { case handled, close, pass }
@@ -271,12 +269,10 @@ private final class DockGrownMenuList: NSView {
     /// 自上而下；子项排在最前面。
     private(set) var rows: [DockGrownMenuRow] = []
     var onPick: ((DockGrownMenuRow) -> Void)?
-    var onHighlight: ((Bool) -> Void)?
     weak var highlighted: DockGrownMenuRow? {
         didSet {
             guard oldValue !== highlighted else { return }
             oldValue?.isHighlighted = false; highlighted?.isHighlighted = true
-            onHighlight?(highlighted != nil)
         }
     }
 

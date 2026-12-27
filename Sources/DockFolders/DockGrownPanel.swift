@@ -94,7 +94,7 @@ enum GlassInk {
     }
 
     /// 图标按钮：底和文字按钮一样。
-    /// onBar：放在应用栏上。应用栏的玻璃不像面板那样调过亮度，后面深浅都有可能，淡底换成它在面板上看起来的颜色，两处才一样、也总看得清。
+    /// onBar：放在应用栏上。后面是壁纸，深浅都有可能，淡底换成实一些的灰，图标总看得清。
     static func capsule(symbol: NSImage, in rect: CGRect, hovered: Bool, enabled: Bool, onBar: Bool = false) {
         let resting = onBar ? NSColor(white: DockWidgetDrawing.isDark ? 0.42 : 0.82, alpha: 0.94) : .labelColor.withAlphaComponent(0.12)
         capsuleBase(rect, color: hovered ? .controlAccentColor : resting)

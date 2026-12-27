@@ -22,6 +22,9 @@ final class DockNoticeController {
         var open: (DockNotice) -> Void
     }
 
+    /// 测试的小条挂出来或收掉了，设置里的“停止”跟着变。
+    var onPreviewChange: ((Bool) -> Void)?
+    private var isPreviewing = false { didSet { if oldValue != isPreviewing { onPreviewChange?(isPreviewing) } } }
     /// 检查程序换成假的时间和指针。
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var pointer: () -> CGPoint = { NSEvent.mouseLocation }
@@ -69,10 +72,12 @@ final class DockNoticeController {
         queue = DockNoticeQueue(); waitingSince = nil
         show(nil, animated: false); hold(false)
         timer?.invalidate(); timer = nil
+        isPreviewing = false
     }
 
     func tick() {
         let time = now()
+        defer { isPreviewing = ([queue.current].compactMap { $0 } + queue.pending).contains { $0.isPreview } }
         var blocked = false
         if queue.current == nil, let next = queue.next {
             switch host.spot(next.anchorID) {
@@ -176,10 +181,10 @@ final class DockNoticeView: GlassCanvasView {
         self.notice = notice; pressed = false
         needsDisplay = true
         setAccessibilityLabel(notice.title + "，" + notice.subtitle)
-        setAccessibilityHelp(notice.kind == .timer ? "单击停止响铃" : "单击打开")
+        setAccessibilityHelp(notice.rings ? "单击停止响铃" : notice.isPreview ? "单击收起" : "单击打开")
         let text = max((notice.title as NSString).size(withAttributes: [.font: Self.titleFont]).width,
                        (notice.subtitle as NSString).size(withAttributes: [.font: Self.subtitleFont]).width)
-        return DockNoticeLayout.width(text: text.rounded(.up), hasButton: notice.stays)
+        return DockNoticeLayout.width(text: text.rounded(.up), hasButton: notice.rings)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -200,10 +205,10 @@ final class DockNoticeView: GlassCanvasView {
                 context.restoreGState()
             } else { drawIcon(notice.application, in: icon) }
         }
-        let room = DockNoticeLayout.textWidth(width: width, hasButton: notice.stays)
+        let room = DockNoticeLayout.textWidth(width: width, hasButton: notice.rings)
         line(notice.title, font: Self.titleFont, color: .labelColor, centerY: DockNoticeLayout.titleY, width: room, middle: notice.kind == .download)
         line(notice.subtitle, font: Self.subtitleFont, color: GlassInk.secondary, centerY: DockNoticeLayout.subtitleY, width: room, middle: false)
-        if notice.stays {
+        if notice.rings {
             GlassInk.capsule("停止", in: DockNoticeLayout.buttonFrame(width: width), font: .systemFont(ofSize: 12, weight: .semibold), hovered: hovered)
         }
     }

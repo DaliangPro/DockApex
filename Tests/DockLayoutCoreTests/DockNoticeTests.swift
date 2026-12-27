@@ -112,3 +112,28 @@ private func agent(_ title: String?, source: String = "claude") -> DockNotice {
     let width = DockNoticeLayout.width(text: 100, hasButton: true)
     #expect(DockNoticeLayout.textWidth(width: width, hasButton: true) == 100)
 }
+
+@Test func `测试的小条一直挂着，真的来了先让开再长回来`() {
+    let preview = DockNotice.agent(AgentFinish(["source": "claude", "name": "Claude", "host": "x", "title": "测试提示"])!,
+                                   application: URL(fileURLWithPath: "/Applications/示例.app"), anchorID: "app:示例", isPreview: true)
+    var queue = DockNoticeQueue()
+    queue.add(preview, at: 0); queue.update(at: 0, hovering: false, blocked: false)
+    queue.update(at: 500, hovering: false, blocked: false)
+    #expect(queue.current == preview && preview.stays && !preview.rings)
+    // 真的提示不会被它挡住，也不会和它合成一条；只停自己的 4 秒。
+    queue.add(agent("甲"), at: 500); queue.update(at: 500, hovering: false, blocked: false)
+    #expect(queue.current == nil)
+    queue.update(at: 500.5, hovering: false, blocked: false)
+    #expect(queue.current == agent("甲"))
+    queue.update(at: 503, hovering: false, blocked: false)
+    #expect(queue.current == agent("甲"))
+    queue.update(at: 504.6, hovering: false, blocked: false); queue.update(at: 505.1, hovering: false, blocked: false)
+    #expect(queue.current == preview)
+    // 开过别的面板后再长出来；收起后就没有了。
+    queue.interrupt(at: 506); queue.update(at: 507, hovering: false, blocked: true)
+    #expect(queue.current == nil)
+    queue.update(at: 508, hovering: false, blocked: false)
+    #expect(queue.current == preview)
+    queue.remove(preview.id, at: 509)
+    #expect(queue.isIdle)
+}

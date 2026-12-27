@@ -420,7 +420,7 @@ private final class FileShelfDragHandle: NSView {
     override func accessibilityPerformPress() -> Bool { onClick?(); return true }
 }
 
-/// 收纳栏的文件列表，一行一个，行的样子与废纸篓列表相同。点一下选中，按住 Command 或 Shift 多选，双击打开；拖选中的任意一个就把选中的一起拖走。
+/// 收纳栏的文件列表，一行一个，行的样子与废纸篓列表相同。底色只给指针停着的那一行；点一下选中（图标角上打勾），按住 Command 或 Shift 多选，双击打开；拖选中的任意一个就把选中的一起拖走。
 @MainActor
 final class FileShelfListView: NSView, NSDraggingSource {
     private static let rowHeight: CGFloat = 26
@@ -551,12 +551,13 @@ final class FileShelfListView: NSView, NSDraggingSource {
     }
 
     private func updateCells() {
-        let active = menus.active, chosen = active.flatMap { menuTargets[$0.key] }, choosing = active?.grown.hasHighlight == true
+        let active = menus.active, chosen = active.flatMap { menuTargets[$0.key] }
         for (path, cell) in cells {
             if let chosen {
-                // 菜单管着的保持选中底色；指针移到菜单项上时换成淡底，强调色只留给那一项。
-                cell.fill = chosen.contains(path) ? (choosing ? .quiet : .accent) : .none
-            } else { cell.fill = hovered == path ? .accent : selected.contains(path) ? .selected : .none }
+                // 菜单管着的只铺淡底，看得出是哪几个；强调色只给指针停着的菜单项。
+                cell.fill = chosen.contains(path) ? .quiet : .none
+            } else { cell.fill = hovered == path ? .accent : .none }
+            cell.isChosen = selected.contains(path)
             let alpha = menus.openings.reduce(menus.alpha(of: "")) { max($0, menuTargets[$1.key]?.contains(path) == true ? menus.alpha(of: $1.key) : 0) }
             if cell.alphaValue != alpha { cell.alphaValue = alpha }
         }
@@ -580,7 +581,6 @@ final class FileShelfListView: NSView, NSDraggingSource {
             self.closeRowMenu()
             DockGrownMenu.perform(item)
         }
-        opening.grown.onHighlight = { [weak self] _ in self?.updateCells() }
         hovered = nil; pressed = nil
         updateCells()
         onMenusChange?()
@@ -600,10 +600,18 @@ final class FileShelfListView: NSView, NSDraggingSource {
         guard menus.isEmpty, !menuRows.isEmpty else { return }
         menuRows = [:]; menuTargets = [:]
         placeScroll(top: 0, document: contentHeight)
-        guard let window, window.isVisible else { return }
-        let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
-        hovered = visibleRect.contains(point) ? url(at: point)?.path : nil
-        updateCells()
+        refreshHover()
+    }
+
+    /// 按指针此刻的位置重新认一遍：拖动、滚动、面板改高度时，系统不一定补发移动和离开。
+    private func refreshHover() {
+        guard menus.isEmpty else { return }
+        var path: String?
+        if let window, window.isVisible {
+            let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+            if visibleRect.contains(point) { path = url(at: point)?.path }
+        }
+        if path != hovered { hovered = path; updateCells() }
     }
 
     func handleMenuKey(_ event: NSEvent) -> Bool {
@@ -613,7 +621,7 @@ final class FileShelfListView: NSView, NSDraggingSource {
         return true
     }
 
-    override func scrollWheel(with event: NSEvent) { if menus.isEmpty { super.scrollWheel(with: event) } }
+    override func scrollWheel(with event: NSEvent) { if menus.isEmpty { super.scrollWheel(with: event); refreshHover() } }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { !menus.isEmpty || super.acceptsFirstMouse(for: event) }
     override func rightMouseDragged(with event: NSEvent) { if !menus.trackPress(at: NSEvent.mouseLocation) { super.rightMouseDragged(with: event) } }
     override func rightMouseUp(with event: NSEvent) { if !menus.releasePress(at: NSEvent.mouseLocation) { super.rightMouseUp(with: event) } }
@@ -624,6 +632,8 @@ final class FileShelfListView: NSView, NSDraggingSource {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        // 重建后，指针已经不在里面的不会再有离开通知。
+        if hovered != nil { refreshHover() }
     }
     override func mouseMoved(with event: NSEvent) {
         if let menu = menus.active { menu.grown.hover(atScreenPoint: NSEvent.mouseLocation); return }
@@ -672,6 +682,7 @@ final class FileShelfListView: NSView, NSDraggingSource {
             item.setDraggingFrame(CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), contents: image)
             return item
         }
+        if hovered != nil { hovered = nil; updateCells() }
         let session = beginDraggingSession(with: items, event: event, source: self)
         session.draggingFormation = .pile
     }
@@ -679,6 +690,7 @@ final class FileShelfListView: NSView, NSDraggingSource {
         context == .outsideApplication ? [.copy, .move, .link, .generic] : [.copy, .move, .generic]
     }
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        refreshHover()
         if !operation.isEmpty { onDragEnded?() }
     }
 
@@ -701,9 +713,11 @@ final class FileShelfListView: NSView, NSDraggingSource {
 /// 收纳栏里的一行：文件图标、名字、放进来的时间，尺寸与废纸篓列表的行相同。
 @MainActor
 private final class FileShelfRow: GlassCanvasView {
-    enum Fill { case none, selected, accent, quiet }
+    enum Fill { case none, accent, quiet }
     let url: URL
     var fill = Fill.none { didSet { if oldValue != fill { needsDisplay = true } } }
+    /// 点选过的：图标右下角打勾，不铺底色。
+    var isChosen = false { didSet { if oldValue != isChosen { needsDisplay = true } } }
     var isNew = false { didSet { if oldValue != isNew { needsDisplay = true } } }
     var added = "" { didSet { if oldValue != added { needsDisplay = true } } }
     private lazy var name = FileManager.default.displayName(atPath: url.path)
@@ -730,7 +744,6 @@ private final class FileShelfRow: GlassCanvasView {
         let row = CGRect(origin: .zero, size: size)
         let color: NSColor? = switch fill {
         case .none: nil
-        case .selected: .controlAccentColor.withAlphaComponent(0.45)
         case .accent: .controlAccentColor
         case .quiet: .labelColor.withAlphaComponent(0.12)
         }
@@ -738,6 +751,7 @@ private final class FileShelfRow: GlassCanvasView {
         let picture = CGRect(x: 6, y: row.midY - 9, width: 18, height: 18)
         icon?.draw(in: picture, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
         if isNew { FileShelfWidget.newDot(at: CGPoint(x: picture.maxX - 1, y: picture.minY + 2), base: 32) }
+        if isChosen { drawCheck(at: CGPoint(x: picture.maxX - 2, y: picture.maxY - 3)) }
         let onAccent = fill == .accent, time = GlassInk.attributes(.systemFont(ofSize: 11), onAccent ? .labelColor : GlassInk.secondary, onAccent: onAccent)
         let used = (added as NSString).size(withAttributes: time)
         (added as NSString).draw(at: CGPoint(x: row.maxX - 6 - used.width, y: row.midY - used.height / 2), withAttributes: time)
@@ -747,7 +761,18 @@ private final class FileShelfRow: GlassCanvasView {
                                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: ink)
     }
 
+    private func drawCheck(at center: CGPoint) {
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: CGRect(x: center.x - 6, y: center.y - 6, width: 12, height: 12)).fill()
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(ovalIn: CGRect(x: center.x - 5, y: center.y - 5, width: 10, height: 10)).fill()
+        let tick = NSBezierPath()
+        tick.move(to: CGPoint(x: center.x - 2.3, y: center.y + 0.1)); tick.line(to: CGPoint(x: center.x - 0.6, y: center.y + 1.8)); tick.line(to: CGPoint(x: center.x + 2.4, y: center.y - 1.7))
+        tick.lineWidth = 1.4; tick.lineCapStyle = .round; tick.lineJoinStyle = .round
+        NSColor.white.setStroke(); tick.stroke()
+    }
+
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
-    override func accessibilityLabel() -> String? { [name, added].filter { !$0.isEmpty }.joined(separator: "，") }
+    override func accessibilityLabel() -> String? { [name, isChosen ? "已选" : "", added].filter { !$0.isEmpty }.joined(separator: "，") }
 }

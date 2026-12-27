@@ -81,7 +81,7 @@ final class PopupSurfaceView: NSView {
         self.radius = radius
         dockGlass = wantsDockGlass && DockGlassBackdropView.isPreferred ? DockGlassBackdropView() : nil
         if let dockGlass {
-            dockGlass.cornerRadius = radius; dockGlass.isToned = true; dockGlass.isFrosted = frosted
+            dockGlass.cornerRadius = radius; dockGlass.isFrosted = frosted
             material = dockGlass
         } else if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()

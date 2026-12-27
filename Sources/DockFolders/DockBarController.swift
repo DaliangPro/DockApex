@@ -1084,7 +1084,6 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     /// 右键空白处时点的位置，菜单正对这里。
     private var blankCenter: CGFloat?
     private var reservedHeadroom: CGFloat = 0
-    private var toneSpan: CGFloat = 100
     /// 菜单需要窗口在应用栏上方多留的高度；0 为收回。
     var onMenuHeadroom: ((CGFloat) -> Void)?
     /// 拖动松手后的落位：各图标和底板从松手那一刻的位置按固定曲线滑到新布局，计时从第一帧画面开始、每帧最多推进 1/60 秒，
@@ -2051,11 +2050,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         let far = max(left + 20, motionGrowth.right.value)
         let right = maxX > bar.maxX || motionGrowth.right.value > bar.maxX + 8
             ? min(bounds.maxX, bar.maxX + DockGlassMotion.overhang(far - bar.maxX, height: current, full: height)) : min(bar.maxX, far)
-        // 菜单与面板互相切换时，亮度处理的范围也慢慢过渡。
-        let span: CGFloat = grownMenu == nil ? 36 : 100
-        toneSpan = reduceMotion || current < 1 ? span : toneSpan + (span - toneSpan) * CGFloat(1 - exp(-delta / 0.06))
-        if abs(toneSpan - span) < 0.5 { toneSpan = span }
-        var growth = DockGlassGrowth(minX: left - bar.minX, maxX: right - bar.minX, height: current, toneSpan: toneSpan)
+        var growth = DockGlassGrowth(minX: left - bar.minX, maxX: right - bar.minX, height: current)
         stepSide(main: main, target: side, height: height, left: left, right: right, delta: delta, reduceMotion: reduceMotion)
         if let step = sideStep {
             let from = max(left, step.minX), to = min(right, step.maxX), low = min(current, max(1, step.height.value))

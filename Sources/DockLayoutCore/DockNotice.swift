@@ -22,17 +22,22 @@ struct DockNotice: Equatable, Sendable {
     /// 哪家 AI（claude、codex…），和它所在的 App。
     private(set) var service: String?
     private(set) var application: URL?
+    /// 设置里点“测试”弹的：一直挂着，点它或点“停止”才收，不打开 App。
+    private(set) var isPreview = false
 
     /// 同一件事的后一条直接换掉前一条，不排队。
     var id: String {
         switch kind {
         case .download: "download"
         case .timer: "timer:" + anchorID
+        case .agent where isPreview: "preview"
         case .agent: "agent:" + anchorID + ":" + (service ?? "")
         }
     }
-    /// 响着铃的一直挂着，等人处理；其余停一会儿自己收。
-    var stays: Bool { kind == .timer }
+    /// 响着铃，等人处理。
+    var rings: Bool { kind == .timer }
+    /// 响铃的和测试的一直挂着；其余停一会儿自己收。
+    var stays: Bool { rings || isPreview }
 
     static func download(_ files: [DownloadedFile], anchorID: String) -> DockNotice {
         let sizes = files.compactMap(\.bytes)
@@ -47,10 +52,10 @@ struct DockNotice: Equatable, Sendable {
         return DockNotice(kind: .timer, anchorID: anchorID, title: "时间到", subtitle: text + "倒计时")
     }
 
-    static func agent(_ finish: AgentFinish, application: URL, anchorID: String) -> DockNotice {
+    static func agent(_ finish: AgentFinish, application: URL, anchorID: String, isPreview: Bool = false) -> DockNotice {
         let done = finish.name + " 做完了"
         return DockNotice(kind: .agent, anchorID: anchorID, title: finish.title ?? done, subtitle: finish.title == nil ? "点一下切过去" : done,
-                          service: finish.source, application: application)
+                          service: finish.source, application: application, isPreview: isPreview)
     }
 
     /// 还挂着或还没轮到时又来一条：下载的合成一条，其余换成新的。
@@ -84,7 +89,7 @@ struct AgentFinish: Equatable, Sendable {
     }
 }
 
-/// 小条一次只挂一条。普通的停 4 秒，指针停在上面不收；响铃的插到最前、一直挂着。
+/// 小条一次只挂一条。普通的停 4 秒，指针停在上面不收；响铃的插到最前、一直挂着；测试的也一直挂着，真的来了先让开，过后再长出来。
 struct DockNoticeQueue: Sendable {
     static let hold: TimeInterval = 4
     /// 指针移开后再留一会儿。
@@ -106,8 +111,7 @@ struct DockNoticeQueue: Sendable {
             self.current = current.merged(with: notice); deadline = time + Self.hold
         } else if let index = waiting.firstIndex(where: { $0.id == notice.id }) {
             waiting[index] = waiting[index].merged(with: notice)
-        } else if notice.stays { waiting.insert(notice, at: 0) }
-        else { waiting.append(notice) }
+        } else { wait(notice) }
     }
 
     mutating func remove(_ id: String, at time: TimeInterval) {
@@ -115,9 +119,11 @@ struct DockNoticeQueue: Sendable {
         if current?.id == id { finish(at: time) }
     }
 
-    /// 被别的面板顶掉或应用栏藏起来了：响铃的等会儿再长出来，其余算看过。
+    private mutating func wait(_ notice: DockNotice) { if notice.rings { waiting.insert(notice, at: 0) } else { waiting.append(notice) } }
+
+    /// 被别的面板顶掉或应用栏藏起来了：响铃的和测试的等会儿再长出来，其余算看过。
     mutating func interrupt(at time: TimeInterval) {
-        if let current, current.stays { waiting.insert(current, at: 0) }
+        if let current, current.stays { wait(current) }
         finish(at: time)
     }
 
@@ -126,8 +132,9 @@ struct DockNoticeQueue: Sendable {
     /// blocked：下一条要长出的地方正开着菜单、面板，或应用栏没露着。这时普通的不再弹，响铃的等着。
     mutating func update(at time: TimeInterval, hovering: Bool, blocked: Bool) {
         if let current {
+            if current.isPreview, !waiting.isEmpty { interrupt(at: time) }
             guard !current.stays else { return }
-            if waiting.first?.stays == true { finish(at: time); return }
+            if waiting.first?.rings == true { finish(at: time); return }
             if hovering { deadline = max(deadline, time + Self.linger) }
             if time >= deadline { finish(at: time) }
             return

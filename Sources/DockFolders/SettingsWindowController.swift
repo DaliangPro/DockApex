@@ -27,8 +27,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         var updateWidget: (ShelfModule, String) -> Void
         var removeWidget: (String) -> Void
         var toggleLogin: () -> Void
-        /// 弹一条某家“做完了”看看样子。
-        var testAgentNotice: (AIService) -> Void
+        /// 弹一条某家“做完了”看看样子，一直挂着；nil 是收起。
+        var testAgentNotice: (AIService?) -> Void
     }
 
     static let size = NSSize(width: 760, height: 620)
@@ -105,6 +105,8 @@ final class SettingsModel: ObservableObject {
     @Published var displays: [DockDisplayDescriptor] = []
     @Published var opensAtLogin = LoginItemService.isEnabled
     @Published var access: [Access] = []
+    /// 测试的小条正挂着。
+    @Published var isTestingAgentNotice = false
     /// 示意 Dock 上的条目：全部小组件，加上离它们最近的几个图标。
     @Published var stage: [DockStageItem] = []
     @Published var selectedWidgetID: String?
@@ -484,6 +486,7 @@ private struct DockSettingsPage: View {
             }
             SettingsRow(title: "AI 做完时提醒", note: "ProNotch 的提醒方式要选“DockApex”") {
                 HStack(spacing: 12) {
+                    if model.isTestingAgentNotice { CapsuleTextButton(title: "停止") { model.actions.testAgentNotice(nil) } }
                     CapsuleMenuButton(title: "测试") {
                         ForEach(AIService.allCases, id: \.self) { service in Button(service.name) { model.actions.testAgentNotice(service) } }
                     }

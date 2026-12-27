@@ -27,11 +27,12 @@ final class DockGlassBackdropView: NSView {
     /// 自建玻璃是否用于界面（与应用栏同一条件）。
     static var isPreferred: Bool { if #available(macOS 26.0, *) { return isSupported }; return false }
 
-    /// 上面要放文字的独立面板：再加一层只调亮度的处理，与从应用栏长出的部分相同。
-    var isToned = false {
+    /// 浮在窗口正上方的大面板（⌥Tab）：后面常是一整页字，再柔焦、收住亮度并铺一层中性底，标题才看得清。
+    /// 应用栏和从它长出、或单独弹出的面板都不用：后面有什么就透出什么。
+    var isFrosted = false {
         didSet {
-            guard isToned != oldValue else { return }
-            if isToned {
+            guard isFrosted != oldValue else { return }
+            if isFrosted {
                 let layer = (NSClassFromString("CABackdropLayer") as? CALayer.Type ?? CALayer.self).init()
                 layer.setValue(true, forKey: "windowServerAware")
                 layer.cornerCurve = .continuous; layer.masksToBounds = true; layer.actions = still
@@ -42,14 +43,6 @@ final class DockGlassBackdropView: NSView {
         }
     }
     private var toneLayer: CALayer?
-    /// 浮在窗口正上方的大面板（⌥Tab）：后面常是一整页字，再柔焦并铺一层中性底，标题才看得清。应用栏长出的面板不用。
-    var isFrosted = false {
-        didSet {
-            guard isFrosted != oldValue else { return }
-            isToned = isToned || isFrosted
-            applyStyle()
-        }
-    }
 
     var cornerRadius: CGFloat = 13 { didSet { if oldValue != cornerRadius { configure() } } }
 
@@ -128,8 +121,8 @@ final class DockGlassBackdropView: NSView {
     private func applyStyle() {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         backdropLayer.filters = (refraction.map { [$0.filter] } ?? []) + style.faceFilters()
-        toneLayer?.filters = (isFrosted ? DockGlassStyle.blur(9) : []) + style.menuToneFilters()
-        if isFrosted, let toneLayer {
+        if let toneLayer {
+            toneLayer.filters = DockGlassStyle.blur(9) + style.frostToneFilters()
             // 底色画在柔焦层里面，跟着同一个圆角裁。
             let tint = toneLayer.sublayers?.first ?? CALayer()
             if tint.superlayer == nil { tint.actions = still; toneLayer.addSublayer(tint) }
@@ -163,7 +156,7 @@ final class DockGlassBackdropView: NSView {
         rimLayer.frame = bounds.insetBy(dx: -DockGlassRim.margin, dy: -DockGlassRim.margin)
         darkLayer.frame = rimLayer.frame
         toneLayer?.frame = bounds
-        if isFrosted { toneLayer?.sublayers?.first?.frame = CGRect(origin: .zero, size: bounds.size) }
+        toneLayer?.sublayers?.first?.frame = CGRect(origin: .zero, size: bounds.size)
         guard let growth, growth.height > 0.5 else {
             if let dent, abs(dent.depth) > 0.02 { placeDent(dent); return }
             backdropHolder.frame = bounds; backdropLayer.frame = bounds
@@ -183,7 +176,7 @@ final class DockGlassBackdropView: NSView {
         backdropHolder.frame = shape.extent
         backdropLayer.frame = CGRect(origin: .zero, size: shape.extent.size)
         grown.place(shape, barRadius: cornerRadius, scale: scale)
-        refraction?.place(shape, barRadius: cornerRadius)
+        refraction?.place(shape)
     }
 
     /// 第一次长出、或深浅与像素密度变了，才换图和滤镜。
@@ -192,7 +185,7 @@ final class DockGlassBackdropView: NSView {
         let key = "\(style.name)@\(scale)"
         if grownStyle != key {
             grownStyle = key
-            grown.install(in: layer!, above: backdropHolder)
+            grown.install(in: layer!)
             grown.apply(style: style, scale: scale)
         }
         guard backdropHolder.mask !== grown.mask else { return }
@@ -233,8 +226,6 @@ struct DockGlassGrowth: Equatable {
     var minX: CGFloat
     var maxX: CGFloat
     var height: CGFloat
-    /// 亮度处理从应用栏上沿起多高显完：面板最下面一行就是小字，要比菜单显得快。
-    var toneSpan: CGFloat = 100
     /// 刚长出来时，贴着应用栏的腰比上半截窄多少；停稳后为零。
     var waistLeft: CGFloat = 0
     var waistRight: CGFloat = 0
@@ -268,10 +259,9 @@ struct DockGlassGrownShape {
     var waistTop: CGFloat { max(bar.maxY + max(leftShoulder, rightShoulder), column.maxY - radius * 1.6) }
     let leftShoulder: CGFloat
     let rightShoulder: CGFloat
-    let toneSpan: CGFloat
-    /// 用到的全部范围。
+    /// 用到的全部范围，取整：折射按这个范围出一张图，不是整像素时整张图错开半格，边上一像素会断断续续。
     var extent: CGRect {
-        CGRect(x: bar.minX, y: bar.minY, width: bar.width, height: max(column.maxY, tower?.maxY ?? 0) - bar.minY)
+        CGRect(x: bar.minX, y: bar.minY, width: bar.width, height: max(column.maxY, tower?.maxY ?? 0) - bar.minY).integral
     }
     /// 两侧的内圆角（肩）：应用栏上沿与长出部分侧边之间。
     struct Joint { var point: CGPoint; var size: CGFloat }
@@ -308,7 +298,7 @@ struct DockGlassGrownShape {
     init(bar own: CGRect, growth: DockGlassGrowth) {
         let minX = growth.minX, maxX = growth.maxX
         let bar = CGRect(x: min(own.minX, minX), y: own.minY, width: max(own.maxX, maxX) - min(own.minX, minX), height: own.height)
-        self.bar = bar; toneSpan = growth.toneSpan
+        self.bar = bar
         // 刚鼓起时肩和圆角都按高度收小；贴着应用栏端头时那一侧没有肩，边直接连成一条线。
         let atEnd = minX - bar.minX < 0.75 || bar.maxX - maxX < 0.75
         let shaped = growth.tower == nil && !atEnd
@@ -390,7 +380,8 @@ struct DockGlassGrownShape {
     var flushRight: Bool { bar.maxX - column.maxX < 0.75 }
 }
 
-/// 长出那一块用到的图层：背景层的遮罩、菜单底下的模糊层、沿新轮廓的亮边与暗线。只移动和缩放，不逐帧重画。
+/// 长出那一块用到的图层：背景层的遮罩、沿新轮廓的亮边与暗线。只移动和缩放，不逐帧重画。
+/// 长出的部分与应用栏是同一个背景层，上面不再盖任何东西：后面有什么就透出什么（12-26 用户指定）。
 @MainActor
 final class DockGlassGrownLayers {
     let mask = CALayer(), rimMask = CALayer(), darkMask = CALayer()
@@ -403,9 +394,6 @@ final class DockGlassGrownLayers {
     /// 菜单的圆角与内圆弧在相接点沿法线分开，各画各的亮边。
     private let towerCorners = [CALayer(), CALayer()], towerWedges = [CAShapeLayer(), CAShapeLayer()], stepWedges = [CAShapeLayer(), CAShapeLayer()]
     private var rimPieces: [CALayer] = [], darkPieces: [CALayer] = []
-    /// 菜单与应用栏是同一块玻璃（同一个背景层、同样的色调和折射，不模糊），这里只补两处：
-    /// mirror 让相接处接着应用栏的画面，不露出停在应用栏上沿的窗口下边；tone 收住过亮或过暗的地方，文字看得清。
-    private let mirror: DockGlassGrownOverlay, tone: DockGlassGrownOverlay
     private let columnRim = CALayer(), columnDark = CALayer()
     /// 细腰的裁切与两侧的暗线，只在刚长出时用。
     private let waistMask = CAShapeLayer(), waistDark = CAShapeLayer()
@@ -413,11 +401,10 @@ final class DockGlassGrownLayers {
     private var columnRimPieces: [CALayer] = [], columnDarkPieces: [CALayer] = []
     private let leftRim = CALayer(), leftDark = CALayer(), rightRim = CALayer(), rightDark = CALayer()
     private let still: [String: CAAction]
-    private var visible: [CALayer] { [waistDark, mirror.layer, tone.layer, columnRim, columnDark, leftRim, leftDark, rightRim, rightDark, towerRim, towerDark, stepRim, stepDark] }
+    private var visible: [CALayer] { [waistDark, columnRim, columnDark, leftRim, leftDark, rightRim, rightDark, towerRim, towerDark, stepRim, stepDark] }
 
     init(actions: [String: CAAction]) {
         still = actions
-        mirror = DockGlassGrownOverlay(.mirror, actions: actions); tone = DockGlassGrownOverlay(.tone, actions: actions)
         func opaque(in parent: CALayer) -> CALayer {
             let layer = CALayer(); layer.backgroundColor = CGColor(gray: 0, alpha: 1); layer.actions = actions
             parent.addSublayer(layer); return layer
@@ -450,15 +437,12 @@ final class DockGlassGrownLayers {
 
     func setHidden(_ hidden: Bool) { for layer in visible { layer.isHidden = hidden } }
 
-    func install(in root: CALayer, above backdrop: CALayer) {
-        guard mirror.layer.superlayer == nil else { return }
-        root.insertSublayer(mirror.layer, above: backdrop)
-        root.insertSublayer(tone.layer, above: mirror.layer)
+    func install(in root: CALayer) {
+        guard columnRim.superlayer == nil else { return }
         for layer in [columnRim, leftRim, rightRim, towerRim, stepRim, columnDark, leftDark, rightDark, towerDark, stepDark, waistDark] { root.addSublayer(layer) }
     }
 
     func apply(style: DockGlassStyle, scale: CGFloat) {
-        tone.layer.filters = style.menuToneFilters()
         waistDark.strokeColor = CGColor(gray: 0, alpha: style.sideLine)
         let column = DockGlassRim.image(style: style, cornerRadius: DockGlassGrownShape.topRadius, scale: scale)
         for layer in [columnRim, towerRim] { layer.contents = column.light }
@@ -541,7 +525,6 @@ final class DockGlassGrownLayers {
                 layer.transform = CATransform3DMakeScale(k * flip, k, 1)
             }
         }
-        mirror.place(shape); tone.place(shape)
     }
 
     private func placeTower(_ shape: DockGlassGrownShape, scale: CGFloat) {
@@ -649,97 +632,6 @@ final class DockGlassDentLayers {
     }
 }
 
-/// 盖在长出部分上的一层，形状与玻璃相同，贴着应用栏上沿渐隐或渐显，看不出分界。
-/// mirror：应用栏玻璃以上沿为镜面翻上去，先整段盖住再化开；取的是已经上过色的玻璃，不再重复上色。
-/// tone：对下面已画好的玻璃只调亮度，往上慢慢显出（菜单 100 点、面板 36 点），不模糊、不加底色。
-@MainActor
-final class DockGlassGrownOverlay {
-    enum Kind { case mirror, tone }
-    let layer: CALayer
-    private let kind: Kind
-    private let source: CALayer
-    private let fade = CAGradientLayer()
-    private let clip = CALayer(), column = CALayer(), left = CAShapeLayer(), right = CAShapeLayer()
-    private let tower = CALayer(), step = CAShapeLayer(), waist = CAShapeLayer()
-
-    init(_ kind: Kind, actions: [String: CAAction]) {
-        self.kind = kind
-        source = (NSClassFromString("CABackdropLayer") as? CALayer.Type ?? CALayer.self).init()
-        source.setValue(true, forKey: "windowServerAware")
-        if kind == .mirror {
-            let replicator = CAReplicatorLayer()
-            replicator.addSublayer(source); replicator.instanceCount = 2
-            layer = replicator
-        } else { layer = source }
-        clip.masksToBounds = true
-        for part in [column, tower] {
-            part.backgroundColor = CGColor(gray: 0, alpha: 1); part.cornerCurve = .continuous
-            clip.addSublayer(part)
-        }
-        let gradient = actions.merging(["colors": NSNull(), "locations": NSNull(), "startPoint": NSNull(), "endPoint": NSNull()]) { first, _ in first }
-        for (shoulder, flip) in [(left, false), (right, true)] {
-            shoulder.path = DockGlassGrownLayers.shoulderPath(flipped: flip); shoulder.fillColor = CGColor(gray: 0, alpha: 1)
-            shoulder.anchorPoint = CGPoint(x: flip ? 0 : 1, y: 0)
-            shoulder.bounds = CGRect(x: 0, y: 0, width: DockGlassGrownShape.shoulderRadius, height: DockGlassGrownShape.shoulderRadius)
-            clip.addSublayer(shoulder)
-        }
-        step.fillColor = CGColor(gray: 0, alpha: 1); clip.addSublayer(step)
-        waist.fillColor = CGColor(gray: 0, alpha: 1)
-        layer.mask = clip
-        fade.colors = Self.ramp(from: kind == .mirror ? 1 : 0, to: kind == .mirror ? 0 : 1)
-        fade.actions = gradient
-        clip.mask = fade
-        for item in [layer, source, clip, column, left, right, tower, step, waist] { item.actions = actions }
-        layer.actions = actions.merging(["instanceTransform": NSNull()]) { first, _ in first }
-    }
-
-    /// 停在应用栏上沿的窗口，下边在上沿以上约 3 点，两角被肩上的折射弯起来，到约 14 点高才并进玻璃的边。
-    /// 这一段镜像要全盖住：一开始就变淡会透出一块带圆角的矩形（12-26）。往上再慢慢化开。
-    private static let mirrorHold: CGFloat = 16, mirrorFade: CGFloat = 30
-    private static let steps = 12
-    /// 两头都平缓的渐变。
-    private static func ramp(from: Double, to: Double) -> [CGColor] {
-        (0...steps).map { i in let t = Double(i) / Double(steps); return CGColor(gray: 0, alpha: from + (to - from) * t * t * (3 - 2 * t)) }
-    }
-
-    func place(_ shape: DockGlassGrownShape) {
-        let top = shape.bar.maxY, height = max(shape.column.maxY, shape.tower?.maxY ?? 0) - top
-        let minX = min(shape.column.minX, shape.waist.lowerBound - shape.leftShoulder), maxX = max(shape.column.maxX, shape.waist.upperBound + shape.rightShoulder)
-        let frame = shape.extent
-        layer.frame = frame
-        if let replicator = layer as? CAReplicatorLayer {
-            // 下边 14 点有圆角和折射，不取。
-            let strip = max(8, shape.bar.height - 14)
-            source.frame = CGRect(x: minX - frame.minX, y: top - strip, width: maxX - minX, height: strip)
-            // 复制变换以图层中心为原点：上沿不动，向上翻转；应用栏不够高时拉长一点，化开之前不断。
-            let stretch = max(1, (Self.mirrorHold + Self.mirrorFade) / strip)
-            replicator.instanceTransform = CATransform3DConcat(CATransform3DMakeScale(1, -stretch, 1), CATransform3DMakeTranslation(0, (1 + stretch) * (top - frame.midY), 0))
-        }
-        // 裁切层里横坐标与玻璃视图相同，纵坐标从应用栏上沿算起。
-        clip.frame = CGRect(x: 0, y: top, width: frame.width, height: height); clip.bounds.origin = CGPoint(x: frame.minX, y: 0)
-        tower.isHidden = shape.tower == nil
-        if let area = shape.tower { tower.frame = area.offsetBy(dx: 0, dy: -top); tower.cornerRadius = shape.towerRadius }
-        step.isHidden = shape.tower == nil
-        if shape.tower != nil { step.path = shape.step.path(dy: -top) }
-        let low = kind == .mirror ? Self.mirrorHold : 0, high = kind == .mirror ? low + Self.mirrorFade : shape.toneSpan
-        fade.frame = clip.bounds
-        fade.startPoint = CGPoint(x: 0.5, y: low / max(1, height)); fade.endPoint = CGPoint(x: 0.5, y: high / max(1, height))
-        column.frame = shape.column.offsetBy(dx: 0, dy: -top)
-        column.cornerRadius = shape.radius
-        if shape.hasWaist {
-            waist.frame = CGRect(origin: .zero, size: shape.column.size)
-            waist.path = shape.waistPath(dx: -shape.column.minX, dy: -shape.column.minY)
-            if column.mask !== waist { column.mask = waist }
-        } else if column.mask != nil { column.mask = nil }
-        for (shoulder, joint) in zip([left, right], shape.joints) {
-            shoulder.isHidden = joint.size < 0.5
-            shoulder.position = CGPoint(x: joint.point.x, y: joint.point.y - top)
-            let k = joint.size / DockGlassGrownShape.shoulderRadius
-            shoulder.transform = CATransform3DMakeScale(k, k, 1)
-        }
-    }
-}
-
 /// 边缘折射：背景层上挂系统玻璃同款的 glassBackground 滤镜，只开内折射；模糊设为零、外溢显式关掉，面色、高光、阴影不设（默认不生效）。
 /// 滤镜按名字从背景层的一个子图层取形状：CASDFLayer（输出效果 CASDFOutputEffect）里放一个连续曲率圆角的
 /// CASDFElementLayer，与系统玻璃的图层树同构。形状图层只作滤镜输入，本身不显示。
@@ -750,12 +642,12 @@ struct DockGlassRefraction {
     let element: CALayer
     let filter: NSObject
     private let holder: CALayer
-    /// 长出那一块的形状：柱体、两个肩的方块，再减去两个圆。
+    /// 长出那一块、菜单高出子项的那一截。
     private let column: CALayer
-    private let squares: [CALayer]
-    private let circles: [CALayer]
-    /// 菜单高出子项的那一截：柱体、内圆角的方块和要减去的圆。
-    private let tower: [CALayer]
+    private let tower: CALayer
+    /// 内圆角（两个肩和台阶）：先用方块填满，再各挖掉一个圆，剩下的正好是看得见的那条弧。
+    private let fillets: [(fill: CALayer, cut: CALayer)]
+    private var extras: [CALayer] { [column, tower] + fillets.map(\.fill) + fillets.map(\.cut) }
 
     static func make() -> DockGlassRefraction? {
         guard let shapeType = NSClassFromString("CASDFLayer") as? CALayer.Type,
@@ -783,20 +675,21 @@ struct DockGlassRefraction {
             return layer
         }
         let column = extra("union"); column.cornerCurve = .continuous
-        let squares = [extra("union"), extra("union")], circles = [extra("subtraction"), extra("subtraction")]
-        let tower = [extra("union"), extra("union"), extra("subtraction")]; tower[0].cornerCurve = .continuous
+        let tower = extra("union"); tower.cornerCurve = .continuous
+        let fillets = (0..<3).map { _ in (fill: extra("union"), cut: extra("subtraction")) }
         holder.addSublayer(element); shape.addSublayer(holder)
         filter.setValue("dockGlassShape", forKey: "inputSourceSublayerName")
         filter.setValue(-30.0, forKey: "inputInnerRefractionAmount")
         filter.setValue(13.5, forKey: "inputInnerRefractionHeight")
         filter.setValue(0.0, forKey: "inputBlurRadius")
         // 最外一两像素的位移由 Distance0 决定（12-19 实测：0 时最外一像素多移约 10 像素，−0.5 时少移约 11 像素）。
-        filter.setValue(-0.32, forKey: "inputRefractionDistance0")
+        filter.setValue(edgeDistance, forKey: "inputRefractionDistance0")
+        filter.setValue(filterName, forKey: "name")
         filter.setValue(0.0, forKey: "inputRefractionDistance1")
         // 外溢默认是开的：纯色底看不出，渐变底里暗处被周围亮色抬高（12-19 竖向渐变中心 46 被抬到 75），必须关掉。
         filter.setValue(0.0, forKey: "inputBleedAmount")
         filter.setValue(0.0, forKey: "inputBleedOpacity")
-        return DockGlassRefraction(shape: shape, element: element, filter: filter, holder: holder, column: column, squares: squares, circles: circles, tower: tower)
+        return DockGlassRefraction(shape: shape, element: element, filter: filter, holder: holder, column: column, tower: tower, fillets: fillets)
     }
 
     /// 形状跟随玻璃外框（调用方已关掉隐式动画）。
@@ -805,46 +698,64 @@ struct DockGlassRefraction {
         element.frame = bounds
     }
 
+    private static let filterName = "dockGlassRefraction", edgeDistance = -0.32
+
     /// 平时不挂多出来的形状，折射与原来一样。
+    /// 形状多于一个时 Distance0 的作用反过来：−0.32 会让最外一像素取到几十点外，底边亮线变成断续的点、顶角透出壁纸色，取 0 才与平时一致（12-26 实测）。
     func setGrown(_ grown: Bool) {
-        for layer in [column] + squares + circles + tower { if grown { holder.addSublayer(layer) } else { layer.removeFromSuperlayer() } }
+        let distance = grown ? 0 : Self.edgeDistance
+        filter.setValue(distance, forKey: "inputRefractionDistance0")
+        shape.superlayer?.setValue(distance, forKeyPath: "filters.\(Self.filterName).inputRefractionDistance0")
+        for layer in extras { if grown { holder.addSublayer(layer) } else { layer.removeFromSuperlayer() } }
     }
 
     /// 上沿弹动时：弹过头高出上沿的那一点，形状也跟着垫高，不露出没上色的画面。
     func place(_ dent: DockGlassDent, bar: CGRect, extent: CGRect) {
         shape.frame = extent; holder.position = .zero; element.frame = bar
-        for layer in squares + circles + tower { layer.isHidden = true }
+        for layer in extras { layer.isHidden = layer !== column }
         column.cornerRadius = 0
         column.frame = CGRect(x: dent.center - dent.halfWidth, y: bar.minY, width: dent.halfWidth * 2, height: bar.height + max(0, -dent.depth))
     }
 
-    func place(_ grown: DockGlassGrownShape, barRadius: CGFloat) {
+    /// 应用栏和长出的部分是一整块玻璃，只有一条外轮廓：折射沿着它走一圈，顶边、侧边、转弯、应用栏上沿都一样，中间没有边（12-26 用户选定）。
+    /// 停在上沿的窗口，投影会从下面透出来，不去遮。它的两个下角在转弯处会弯成圆角：那里“往里”是斜着朝下，取到的是窗口下面的壁纸，
+    /// 窗口往上挪，弯的样子跟着变；系统玻璃方向相同，只是有模糊、看不清。关掉那一段的折射下沿会直，但连接处就像平玻璃（12-26 用户选定统一）。
+    func place(_ grown: DockGlassGrownShape) {
         shape.frame = CGRect(origin: .zero, size: grown.extent.size)
-        holder.position = CGPoint(x: -grown.extent.minX, y: 0)
+        holder.position = CGPoint(x: -grown.extent.minX, y: -grown.extent.minY)
         element.frame = grown.bar
-        column.frame = grown.column; column.cornerRadius = grown.radius + 0.5
+        column.isHidden = false; column.frame = grown.column; column.cornerRadius = grown.radius + 0.5
+        tower.isHidden = grown.tower == nil
+        if let area = grown.tower { tower.frame = area; tower.cornerRadius = grown.towerRadius + 0.5 }
         for (i, joint) in grown.joints.enumerated() {
-            // 有细腰时仍按上半截的宽度取形状：玻璃始终在形状以内，侧边的折射随腰撑开自然显出来。
-            let edge = i == 0 ? grown.column.minX : grown.column.maxX
-            let size = joint.size, top = joint.point.y, x = i == 0 ? edge - size : edge
-            squares[i].isHidden = size < 0.5; circles[i].isHidden = size < 0.5
-            // 方块往应用栏和长出那块里都多伸一截：肩内侧离边缘的深度才连续，折射不会在交角处断开。
-            let reach = min(size * 2, grown.column.width * 0.8)
-            let down = min(size * 2, grown.bar.height - 1)
-            squares[i].frame = CGRect(x: i == 0 ? x : x - reach, y: top - down, width: size + reach, height: size + down)
-            circles[i].frame = CGRect(x: i == 0 ? x - size : x, y: top, width: size * 2, height: size * 2)
-            circles[i].cornerRadius = size
+            // 有细腰时仍按上半截的宽度取形状，玻璃始终在形状以内。
+            let left = i == 0, edge = left ? grown.column.minX : grown.column.maxX, size = joint.size, top = joint.point.y
+            let end = left ? edge - size - grown.bar.minX : grown.bar.maxX - edge - size
+            place(fillets[i], center: CGPoint(x: left ? edge - size : edge + size, y: top + size), radius: size, from: edge, opensRight: !left,
+                  top: top + size, into: min(size * 2, grown.column.width * 0.8), below: min(size * 2, grown.bar.height - 1),
+                  outward: end - DockGlassGrownShape.barCorner, upward: grown.column.maxY - grown.radius * 1.6 - top - size, isTall: true)
         }
-        let step = grown.step, r = step.radius
-        tower[0].isHidden = grown.tower == nil
-        for layer in tower.dropFirst() { layer.isHidden = grown.tower == nil || r < 0.5 }
-        guard let area = grown.tower else { return }
-        tower[0].frame = area; tower[0].cornerRadius = grown.towerRadius + 0.5
-        // 方块往菜单和子项里都多伸一截，与两侧的肩相同；上边到相接点为止，再减去圆。
-        let deep = min(r * 2, area.width * 0.8), x = step.opensRight ? step.start.x - deep : step.end.x
-        tower[1].frame = CGRect(x: x, y: step.end.y - r * 2, width: abs(step.end.x - step.start.x) + deep, height: step.start.y - step.end.y + r * 2)
-        tower[2].frame = CGRect(x: step.center.x - r, y: step.center.y - r, width: r * 2, height: r * 2)
-        tower[2].cornerRadius = r
+        let step = grown.step, area = grown.tower ?? .zero, end = step.opensRight ? grown.column.maxX - step.end.x : step.end.x - grown.column.minX
+        // 高差小时圆弧接在菜单的圆角上，上面是菜单，不能往上挖。
+        let isTall = abs(step.normal.dy) < 0.001
+        place(fillets[2], center: step.center, radius: area.isEmpty ? 0 : step.radius, from: step.start.x, opensRight: step.opensRight,
+              top: step.start.y, into: min(step.radius * 2, area.width * 0.8), below: step.radius * 2,
+              outward: end - grown.radius * 1.6, upward: isTall ? area.maxY - grown.towerRadius * 1.6 - step.start.y : 0, isTall: isTall)
+    }
+
+    /// 方块从 from 起往玻璃里、往弧线两头外面都多伸一截，挖掉的那块也一样长出去：离轮廓的深度才处处准确，
+    /// 弧线两头不会冒出一条细斜线。outward、upward 是两头各有多少直边可伸。
+    private func place(_ fillet: (fill: CALayer, cut: CALayer), center: CGPoint, radius: CGFloat, from: CGFloat, opensRight: Bool, top: CGFloat,
+                       into: CGFloat, below: CGFloat, outward: CGFloat, upward: CGFloat, isTall: Bool) {
+        fillet.fill.isHidden = radius < 0.5; fillet.cut.isHidden = radius < 0.5
+        guard radius >= 0.5 else { return }
+        let side: CGFloat = opensRight ? 1 : -1, reach: CGFloat = 16
+        let inner = from - side * into, outer = center.x + side * min(reach, max(0, outward)), bottom = center.y - radius - below
+        fillet.fill.frame = CGRect(x: min(inner, outer), y: bottom, width: abs(outer - inner), height: top + min(reach, max(0, upward)) - bottom)
+        let near = center.x - side * radius, long = radius * 2 + reach
+        // 往玻璃里多挖十分之一点：两块直边重合时深度取谁的会来回跳，折射里留下一条很淡的斜线。
+        fillet.cut.frame = CGRect(x: opensRight ? near : near - long, y: center.y - radius, width: long, height: isTall ? long : radius * 2).offsetBy(dx: -side * 0.1, dy: -0.1)
+        fillet.cut.cornerRadius = radius
     }
 }
 
@@ -886,9 +797,8 @@ struct DockGlassStyle: Sendable {
         name == "dark" ? Self.darkFace() : Self.lightFace()
     }
 
-    /// 菜单上只调亮度、不改色相也不模糊：深色把 0.69（后面是白窗）收到约 0.48，浅色把 0.15（后面是黑窗）抬到约 0.39，
-    /// 常见壁纸的中间亮度基本不动，看上去仍是应用栏那块玻璃。
-    @MainActor func menuToneFilters() -> [NSObject] {
+    /// ⌥Tab 面板上只调亮度、不改色相：深色把 0.69（后面是白窗）收到约 0.48，浅色把 0.15（后面是黑窗）抬到约 0.39。
+    @MainActor func frostToneFilters() -> [NSObject] {
         Self.face(curve: name == "dark" ? [0, 0.36, 0.62, 0.4] : [0.34, 0.42, 0.68, 1], chroma: [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
     }
 

@@ -872,7 +872,6 @@ private final class GroupGridView: NSView {
             guard let self, let opening, self.menus.active === opening else { return }
             self.perform(item, on: opening)
         }
-        opening.grown.onHighlight = { [weak self] _ in self?.updateMenuTiles() }
         (menu as? ShelfApplicationMenu)?.onItemsChanged = { [weak self, weak opening] in
             guard let self, let opening, self.menus.active === opening else { return }
             self.reloadMemberMenu()
@@ -939,12 +938,9 @@ private final class GroupGridView: NSView {
         setAccessibilityChildren(tiles as [Any] + (menus.active.map { [$0.grown.clip.subviews.first as Any] } ?? []))
     }
 
-    /// 开着菜单的图标保持选中的底色；指针移到菜单项上时换成淡底，强调色只留给那一项。
+    /// 开着菜单的图标只铺淡底，看得出是哪一个；强调色只给指针停着的菜单项。
     private func updateMenuTiles() {
-        let active = menus.active
-        for tile in tiles {
-            tile.menuState = tile.app.path == active?.key ? (active?.grown.hasHighlight == true ? .quiet : .selected) : .none
-        }
+        for tile in tiles { tile.showsMenu = tile.app.path == menus.active?.key }
     }
 
     func advanceMemberMenu(delta: TimeInterval, reduceMotion: Bool) -> Bool {
@@ -1106,9 +1102,8 @@ private final class GroupTileView: NSView {
     var badge: String? { didSet { if oldValue != badge { needsDisplay = true; setAccessibilityValue(badge) } } }
     private var runtimeImage: NSImage?
     var displayedImage: NSImage? { runtimeImage }
-    enum MenuState { case none, selected, quiet }
     /// 正开着自己的右键菜单。
-    var menuState = MenuState.none { didSet { if oldValue != menuState { needsDisplay = true } } }
+    var showsMenu = false { didSet { if oldValue != showsMenu { needsDisplay = true } } }
     /// 下面某一行撑开了菜单，自己往上让了多少。
     var menuShift: CGFloat = 0
     private var runtimeIsRunning = false
@@ -1140,8 +1135,8 @@ private final class GroupTileView: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         // 指针移上去或键盘选中：整格铺上选中的颜色。面板圆角 20，格子离边 8～10，取 11 同心。
-        let highlighted = menuState == .none ? hovered || keyboardSelected : menuState == .selected
-        if highlighted || menuState == .quiet {
+        let highlighted = !showsMenu && (hovered || keyboardSelected)
+        if highlighted || showsMenu {
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             (highlighted ? NSColor.controlAccentColor : NSColor.white.withAlphaComponent(dark ? 0.18 : 0.5)).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 11, yRadius: 11).fill()

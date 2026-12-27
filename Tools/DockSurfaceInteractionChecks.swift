@@ -10,6 +10,9 @@ struct DockSurfaceInteractionChecks {
         setvbuf(stdout, nil, _IONBF, 0)
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
+        // 拖动途中会看真实鼠标有没有松开：跑检查时用户正好点一下，就被当成松手。换成一直没按。
+        let pressed: @convention(block) (AnyObject) -> UInt = { _ in 0 }
+        method_setImplementation(class_getClassMethod(NSEvent.self, #selector(getter: NSEvent.pressedMouseButtons))!, imp_implementationWithBlock(pressed))
         var checks = 0
         func check(_ value: @autoclosure () -> Bool, _ reason: String) {
             if !value() { print("未通过：\(reason)") }

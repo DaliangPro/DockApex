@@ -49,7 +49,7 @@ Rest the pointer on a running app and thumbnails of its windows pop up, minimize
 - **Notices**: a small strip grows from the matching icon and goes away after 4 seconds. Nothing pops up in full screen or while a menu or panel is open.
   - Downloads: when a file lands in the Downloads folder, the strip shows its name and size; click to open it. You need to have used the File Shelf once.
   - Timer finished: stays up while the timer is ringing; click to stop.
-  - AI finished: works with ProNotch, when its reminder style is set to “DockApex”. Turn it off on the Dock page in settings.
+  - AI finished: works with ProNotch, when its reminder style is set to “DockApex”. Turn it off on the Dock page in settings. “测试” (Test) next to the switch shows a sample that stays until you click it or “停止” (Stop).
 
 ## Switching windows
 

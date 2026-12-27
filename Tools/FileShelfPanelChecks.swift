@@ -46,6 +46,25 @@ struct FileShelfPanelChecks {
                 if type == .leftMouseDown { list.mouseDown(with: event) } else { list.mouseUp(with: event) }
             }
         }
+        // 底色看那一行空白处的像素：没有底色时是透明的。
+        func tinted(_ least: CGFloat = 0.3) -> [Int] {
+            files.indices.filter { index in
+                let row = list.subviews.first { $0.accessibilityLabel()?.hasPrefix("示例文稿 \(index + 1)") == true } as! GlassCanvasView
+                let image = NSBitmapImageRep(cgImage: row.picture(of: row.bounds) { row.draw(row.bounds) }!)
+                return image.colorAt(x: image.pixelsWide / 2 + 60, y: image.pixelsHigh / 2)!.alphaComponent > least
+            }
+        }
+        func moved(_ y: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: .mouseMoved, location: list.convert(CGPoint(x: 80, y: y), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+        }
+        let left = NSEvent.enterExitEvent(with: .mouseExited, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        check(tinted().isEmpty, "刚展开哪一行都没有底色")
+        list.mouseMoved(with: moved(20 + 28 + 13)); check(tinted() == [1], "指针停在哪一行，哪一行有底色")
+        list.mouseExited(with: left); check(tinted().isEmpty, "指针离开就没有底色")
+        list.selectAll(); check(tinted().isEmpty && list.selected.count == 6, "全选也不铺底色")
+        list.mouseMoved(with: moved(20 + 13)); check(tinted() == [0], "选中着的，也只有指针停着的那一行有底色")
+        list.draggingSession(unsafeBitCast(NSObject(), to: NSDraggingSession.self), endedAt: .zero, operation: []); check(tinted().isEmpty, "拖完按指针位置重新认，不留在原来那一行")
+        click(20 + 110 + 6 + 20 + 28 + 13); click(20 + 110 + 6 + 20 + 28 + 13); check(list.selected.isEmpty, "点两下取消")
         click(20 + 13); check(list.selected == [files[0].path] && texts().contains("已选 1 个"), "点一行选中")
         click(20 + 28 + 13, .command); click(20 + 110 + 6 + 20 + 13, .shift); check(list.selected == [files[0].path, files[1].path, files[4].path], "按住 Command 或 Shift 多选，隔着区名也对得上")
         click(20 + 28 + 13); click(20 + 28 + 13); check(list.selected.isEmpty, "再点一下取消")
@@ -71,6 +90,16 @@ struct FileShelfPanelChecks {
         }
         button("隔空投送").mouseExited(with: move)
         check(texts().contains("6 个文件"), "移开后恢复文件数")
+
+        // 右键某一行：菜单撑开，那一行只有淡底，不是强调色。
+        panel.menuRoom = { 900 }
+        list.mouseMoved(with: moved(20 + 28 + 13))
+        let press = NSEvent.mouseEvent(with: .rightMouseDown, location: list.convert(CGPoint(x: 80, y: 20 + 28 + 13), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        check(list.menu(for: press) == nil && list.menus.active != nil, "右键在那一行上方撑开菜单")
+        check(tinted().isEmpty && tinted(0.05) == [1], "撑开菜单时那一行只有淡底")
+        panel.closeRowMenu()
+        while !list.menus.isEmpty { _ = list.menus.step(1.0 / 60, reduceMotion: true) }
+        panel.placeMenus()
 
         button("清空全部").performClick(nil)
         check(removed == files.map(\.path), "清空全部应把两个区的文件都去掉")
