@@ -476,7 +476,7 @@ private struct DockSettingsPage: View {
             }
         }
         SettingsBox {
-            SettingsRow(title: "访达旁的文件夹", note: "右键访达时显示") { finderFolders }
+            SettingsRow(title: "访达旁的文件夹") { finderFolders }
             SettingsRow(title: "⌥Tab 切换窗口", note: options.windowSwitcher != false && WindowSwitcher.shared.isTaken ? "⌥Tab 已被别的 App 占用" : nil) {
                 toggle("⌥Tab 切换窗口", options.windowSwitcher != false) { on in
                     model.actions.change(on ? "按 ⌥Tab 在窗口之间切换。" : "⌥Tab 不再切换窗口。") {
@@ -484,7 +484,7 @@ private struct DockSettingsPage: View {
                     }
                 }
             }
-            SettingsRow(title: "AI 做完时提醒", note: "ProNotch 的提醒方式要选“DockApex”") {
+            SettingsRow(title: "AI 做完时提醒") {
                 HStack(spacing: 12) {
                     if model.isTestingAgentNotice { CapsuleTextButton(title: "停止") { model.actions.testAgentNotice(nil) } }
                     CapsuleMenuButton(title: "测试") {
@@ -766,7 +766,8 @@ private struct GeneralSettingsPage: View {
             Text("权限").font(SettingsStyle.note).foregroundStyle(.secondary).padding(.leading, SettingsStyle.inset)
             SettingsBox {
                 ForEach(model.access) { access in
-                    SettingsRow(title: access.kind.rawValue, note: access.note) {
+                    // 用来做什么只在还没允许时写，帮着决定给不给。
+                    SettingsRow(title: access.kind.rawValue, note: access.granted ? nil : access.note) {
                         if access.granted { Text("已允许").font(.system(size: 12)).foregroundStyle(.secondary) }
                         else { CapsuleTextButton(title: "去允许") { model.allow(access.kind) } }
                     }

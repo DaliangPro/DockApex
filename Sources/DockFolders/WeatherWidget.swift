@@ -93,7 +93,6 @@ final class WeatherStore: NSObject {
         default: isLoading = true; onChange?(); manager.requestLocation()
         }
     }
-    static var hasLocation: Bool { ![.notDetermined, .denied, .restricted].contains(CLLocationManager().authorizationStatus) }
     /// 用户点了“用当前位置”才问系统要权限。
     func askLocation() {
         guard isLive else { return }

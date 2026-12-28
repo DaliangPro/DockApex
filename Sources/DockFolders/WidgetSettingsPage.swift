@@ -140,41 +140,37 @@ struct WidgetSettingsPage: View {
     }
 }
 
-/// 选中的那一种：左边是名称、用途和看什么，右边是每种大小在 Dock 上的真实样子。
+/// 选中的那一种：正中是每种大小在 Dock 上的真实样子，左边是看什么。名称看下面选中的卡片，这里不再写。
 private struct WidgetDetail: View {
     @ObservedObject var model: SettingsModel
     @Namespace private var space
 
     var body: some View {
         let kind = model.selectedKind, module = model.selectedModule, named = model.sizes.count > 1
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(kind.name).font(SettingsStyle.body)
-                Text(kind.purpose).font(SettingsStyle.note).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                if let module {
-                    if let note = note(module) { Text(note).font(SettingsStyle.note).foregroundStyle(.secondary) } else { WidgetContentMenu(model: model, module: module) }
-                } else { Text(named ? "点一种大小就放上去" : "点一下就放上去").font(SettingsStyle.note).foregroundStyle(.secondary) }
-            }.lineLimit(1).padding(.vertical, 12)
-            Spacer(minLength: 0)
-            ForEach(model.sizes) { size in
-                let on = module != nil && (!named || size.span == shownSpan(kind, module))
-                Button { model.choose(span: size.span) } label: {
-                    VStack(spacing: 7) {
-                        Image(nsImage: size.image)
-                        if named { Text(DockWidgetController.sizeName(size.span)).font(SettingsStyle.note).foregroundStyle(on ? .primary : .secondary) }
+        // 左右两块一样宽，中间才在正中；左边放不下的长名字截短。
+        HStack(spacing: 8) {
+            ZStack { if let module { WidgetContentMenu(model: model, module: module).lineLimit(1) } }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                ForEach(model.sizes) { size in
+                    let on = module != nil && (!named || size.span == shownSpan(kind, module))
+                    Button { model.choose(span: size.span) } label: {
+                        VStack(spacing: 7) {
+                            Image(nsImage: size.image)
+                            if named { Text(DockWidgetController.sizeName(size.span)).font(SettingsStyle.note).foregroundStyle(on ? .primary : .secondary) }
+                        }
+                        .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, named ? 7 : 12).frame(minWidth: 62)
+                        .background {
+                            if on { RoundedRectangle(cornerRadius: 8, style: .continuous).fill(SettingsStyle.fill).matchedGeometryEffect(id: "size", in: space) }
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, named ? 7 : 12).frame(minWidth: 62)
-                    .background {
-                        if on { RoundedRectangle(cornerRadius: 8, style: .continuous).fill(SettingsStyle.fill).matchedGeometryEffect(id: "size", in: space) }
-                    }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(kind.name + (named ? DockWidgetController.sizeName(size.span) : "")).accessibilityAddTraits(on ? .isSelected : [])
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(kind.name + (named ? DockWidgetController.sizeName(size.span) : "")).accessibilityAddTraits(on ? .isSelected : [])
-            }
+            }.fixedSize()
+            Color.clear.frame(minWidth: 0, maxWidth: .infinity, maxHeight: 0)
         }
-        .padding(.leading, SettingsStyle.inset).padding(.trailing, 8).frame(height: 96)
+        .padding(.horizontal, SettingsStyle.inset).frame(height: 96)
         .background(SettingsStyle.box, in: RoundedRectangle(cornerRadius: SettingsStyle.boxRadius, style: .continuous))
         .animation(.snappy(duration: 0.24), value: module?.span)
     }
@@ -182,16 +178,6 @@ private struct WidgetDetail: View {
     /// 存下的大小现在选不了时，与栏上一样用不超过它的最大一档。
     private func shownSpan(_ kind: DockWidgetKind, _ module: ShelfModule?) -> Int? {
         module.map { module in kind.spans.filter { $0 <= module.span }.max() ?? kind.spans[0] }
-    }
-
-    /// 只在它现在用不了或看不到时说明原因。
-    private func note(_ module: ShelfModule) -> String? {
-        switch module.kind {
-        case ShelfModule.disks, ShelfModule.batteries: model.widgets.widget(for: module.id)?.isShown == false ? DockWidgetController.kind(module.kind)?.appears.map { $0 + "才出现" } : nil
-        case ShelfModule.nextMeeting: NextMeetingWidget.hasAccess ? nil : "需要日历权限"
-        case ShelfModule.weather: module.places == nil && !WeatherStore.hasLocation ? "在 Dock 上点它选城市" : nil
-        default: nil
-        }
     }
 }
 
@@ -246,7 +232,7 @@ private struct WidgetContentMenu: View {
 
     private func menu(_ title: String, @ViewBuilder content: () -> some View) -> AnyView {
         AnyView(Menu(content: content) { WidgetChoiceLabel(title: title) }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).frame(maxWidth: 170, alignment: .leading).fixedSize())
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).frame(maxWidth: 170, alignment: .leading).fixedSize(horizontal: false, vertical: true))
     }
 }
 
@@ -272,7 +258,7 @@ struct WidgetCheckList: View {
 
     var body: some View {
         Button { isOpen.toggle() } label: { WidgetChoiceLabel(title: title) }
-            .buttonStyle(.plain).frame(maxWidth: 170, alignment: .leading).fixedSize()
+            .buttonStyle(.plain).frame(maxWidth: 170, alignment: .leading).fixedSize(horizontal: false, vertical: true)
             // 对准按钮左端固定的一段：勾选时按钮文字变长变短，弹出框不能跟着左右挪。
             .popover(isPresented: $isOpen, attachmentAnchor: .rect(.rect(CGRect(x: 0, y: 0, width: 44, height: 24))), arrowEdge: .bottom) { list }
     }
