@@ -1428,6 +1428,10 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
                     !externalApps || isFileOperationTarget(targetID), let rect = screenRect(for: targetID) {
                 onHint?(isFileOperationTarget(targetID) ? "松开移到“\(item.name)”" : "松开用“\(item.name)”打开", rect)
             }
+            // 不对着图标：放下就是在应用栏上加一个入口。图标不让位，用文字说明。
+            else if externalDrag, externalTargetID == nil, !externalApps {
+                onHint?("松开添加到应用栏", CGRect(x: screenPoint.x - 1, y: screenPoint.y + 30, width: 2, height: 2))
+            }
             // 拖到目标中央即长出文件夹底板并出这一条提示。
             else if let id = mergeIntent.target, let item = items.first(where: { $0.id == id }), let rect = screenRect(for: id) {
                 onHint?(item.isGroup ? "松开加入分组" : "松开创建分组", rect)
@@ -1628,7 +1632,10 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
             // 进入目标中央时锁住用户实际看见的目标，避免插入占位继续把目标推走。
             mergeSnapshot = currentSnapshot(excluding: sourceID)
         }
-        if mergeIntent.target == nil {
+        if externalDrag, !externalApps || isOverFileSection(point) {
+            // 文件是放进图标里的，图标不让位；App 拖到右侧的收纳栏、文件夹、废纸篓上也一样。
+            dragGap = nil
+        } else if mergeIntent.target == nil {
             let candidateGap = DockMotionLayout.insertionGap(point: point, items: motion, frames: presented, position: position, excluding: sourceID)
             let firstFile = items.firstIndex(where: { $0.section == .files }) ?? items.count
             let firstMovable = items.first?.id == Self.finderID ? 1 : 0
@@ -1639,6 +1646,16 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
                 dragGap = max(firstFile, min(items.count, candidateGap))
             } else { dragGap = max(firstMovable, min(firstFile, candidateGap)) }
         }
+    }
+
+    /// 指针正对着右侧（文件、小组件、废纸篓）的某个图标。
+    private func isOverFileSection(_ point: CGPoint) -> Bool {
+        guard let id = externalHit(point) else { return false }
+        return items.first(where: { $0.id == id })?.section == .files
+    }
+    /// 从外面拖来的东西正对着哪个图标：图标上下的留白和图标之间的窄缝也算，免得擦着边时时有时无。
+    private func externalHit(_ point: CGPoint) -> String? {
+        DockMotionLayout.columnHit(point, frames: presented, orderedIDs: items.map(\.id), bar: backdropRect, position: position, gap: metrics.gap)
     }
 
     func finishDrag(at point: CGPoint, cancelled: Bool) {
@@ -1775,7 +1792,13 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
 
     private func moveGhost(_ screenPoint: CGPoint) {
         ghostView?.removing = outsideForRemoval
-        ghostPanel?.setFrameOrigin(CGPoint(x: screenPoint.x - grabOffset.x, y: screenPoint.y - grabOffset.y))
+        // 各屏独立桌面时，一扇窗口只在一块屏上显示：伸出屏幕边的那部分会被切掉，过半时整个跑到相邻的屏去。
+        // 始终整个留在一块屏里；指针只是稍微越过屏幕边、松手仍算放在栏上时，留在应用栏这块屏。
+        let origin = CGPoint(x: screenPoint.x - grabOffset.x, y: screenPoint.y - grabOffset.y)
+        let own = window?.screen?.frame
+        let screen = own.flatMap { DockMotionLayout.distanceOutside(screenPoint, rect: $0) < 35 ? $0 : nil }
+            ?? NSScreen.screens.first { NSMouseInRect(screenPoint, $0.frame, false) }?.frame ?? own
+        ghostPanel?.setFrameOrigin(DockMotionLayout.dragImageOrigin(origin, size: dragGhostSize, screen: screen))
     }
 
     /// 栏的空白处（右键、Control 点按）：菜单从点的位置长出来；长不出来时（左右应用栏等）交给系统弹出。
@@ -2364,7 +2387,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         }
         guard !urls.isEmpty else { return [] }
         let point = convert(sender.draggingLocation, from: nil)
-        let target = DockMotionLayout.hitTest(point, frames: presented, orderedIDs: items.map(\.id), expansion: 0)
+        let target = externalHit(point)
         if let target, items.first(where: { $0.id == target })?.acceptsFileDrops == false { endExternal(); return [] }
         if isInternalReference(sender.draggingPasteboard), isFileOperationTarget(target) { endExternal(); return [] }
         if !externalDrag {
@@ -2401,7 +2424,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
     }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let point = convert(sender.draggingLocation, from: nil)
-        let target = DockMotionLayout.hitTest(point, frames: presented, orderedIDs: items.map(\.id), expansion: 0)
+        let target = externalHit(point)
         return !fileURLs(sender.draggingPasteboard).isEmpty
             && !(isInternalReference(sender.draggingPasteboard) && isFileOperationTarget(target))
             && (target.flatMap { id in items.first(where: { $0.id == id })?.acceptsFileDrops } ?? true)
@@ -2410,7 +2433,7 @@ final class DockMotionSurface: NSView, NSMenuDelegate {
         dragPoint = convert(sender.draggingLocation, from: nil)
         updateIntent(at: dragPoint, time: ProcessInfo.processInfo.systemUptime)
         let urls = fileURLs(sender.draggingPasteboard)
-        let hit = DockMotionLayout.hitTest(dragPoint, frames: presented, orderedIDs: items.map(\.id), expansion: 0)
+        let hit = externalHit(dragPoint)
         let internalReference = isInternalReference(sender.draggingPasteboard)
         let gap = dragGap
         let target: String?

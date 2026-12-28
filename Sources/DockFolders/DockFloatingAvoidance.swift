@@ -73,6 +73,8 @@ final class DockFloatingAvoidance: @unchecked Sendable {
     private var forwardQueued = false
     /// 窗口事件同时把触发事件的进程号转给大窗口避让（在主线程调用，零延迟合并），优先第一眼扫描该进程。
     var onWindowEvent: (@MainActor (Set<pid_t>) -> Void)?
+    /// 推过输入法的语音条：说明这个输入法已经不知道应用栏占了多高（在主线程调用）。
+    var onInputBarLift: (@MainActor (pid_t) -> Void)?
 
     init(onMove: @escaping @Sendable (String, CGFloat) -> Void) { self.onMove = onMove }
 
@@ -431,6 +433,9 @@ final class DockFloatingAvoidance: @unchecked Sendable {
         let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)"
         reportLock.withLock { report.moved += 1; report.lastApp = name }
         onMove(name, distance)
+        if isInputMethod(pid) {
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.onInputBarLift?(pid) } }
+        }
     }
 
     private static func isSystemApplication(_ app: NSRunningApplication?, ownBundlePath: String) -> Bool {

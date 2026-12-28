@@ -378,3 +378,13 @@ func inputMethodBars() {
     #expect(moved(CGRect(x: 2514, y: 10, width: 36, height: 36)) == nil)
     #expect(moved(lg) == nil)
 }
+
+@Test("丢了占位的输入法等空下来再重启，且不会接连重启")
+func inputMethodRecovery() {
+    func ready(_ key: Double, _ lift: Double, _ sync: Double?) -> Bool { DockWorkAreaGeometry.canRecoverInputMethod(sinceKey: key, sinceLift: lift, sinceSync: sync) }
+    #expect(ready(8, 8, nil))
+    #expect(ready(20, 20, 300))
+    #expect(!ready(3, 20, nil))
+    #expect(!ready(20, 3, nil))
+    #expect(!ready(20, 20, 299))
+}

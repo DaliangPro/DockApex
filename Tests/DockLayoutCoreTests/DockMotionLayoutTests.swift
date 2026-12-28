@@ -355,3 +355,37 @@ private let motionBounds = CGRect(x: 0, y: 0, width: 700, height: 90)
         #expect(min(handle.width, handle.height) >= 7)
     }
 }
+
+@Test func `拖着的图标整个留在指针所在的屏里`() {
+    let screen = CGRect(x: 0, y: 0, width: 2560, height: 1440), size = CGSize(width: 128, height: 62)
+    // 指针压到屏幕底边：图标贴着底边，不伸到下面那块屏。
+    #expect(DockMotionLayout.dragImageOrigin(CGPoint(x: 900, y: -34), size: size, screen: screen) == CGPoint(x: 900, y: 0))
+    #expect(DockMotionLayout.dragImageOrigin(CGPoint(x: 2500, y: 1420), size: size, screen: screen) == CGPoint(x: 2432, y: 1378))
+    #expect(DockMotionLayout.dragImageOrigin(CGPoint(x: 900, y: 12), size: size, screen: screen) == CGPoint(x: 900, y: 12))
+    // 指针到了下面那块屏，图标也整个过去。
+    let below = CGRect(x: 252, y: -1329, width: 2056, height: 1329)
+    #expect(DockMotionLayout.dragImageOrigin(CGPoint(x: 900, y: -30), size: size, screen: below) == CGPoint(x: 900, y: -62))
+    #expect(DockMotionLayout.dragImageOrigin(CGPoint(x: 900, y: -30), size: size, screen: nil) == CGPoint(x: 900, y: -30))
+}
+
+@Test func `外面拖来的文件挨着图标上下和窄缝都算对着它`() throws {
+    for position in [DockPosition.bottom, .left, .right] {
+        let bounds = position == .bottom ? CGRect(x: 0, y: 0, width: 700, height: 90) : CGRect(x: 0, y: 0, width: 90, height: 700)
+        let snapshot = DockMotionLayout.snapshot(items: motionItems, in: bounds, position: position, metrics: .init(), pointer: nil)
+        func hit(_ point: CGPoint) -> String? {
+            DockMotionLayout.columnHit(point, frames: snapshot.frames, orderedIDs: motionItems.map(\.id), bar: snapshot.background, position: position, gap: 2)
+        }
+        let frame = try #require(snapshot.frames["app:3"]), bar = snapshot.background
+        if position == .bottom {
+            #expect(hit(CGPoint(x: frame.midX, y: bar.minY + 1)) == "app:3")
+            #expect(hit(CGPoint(x: frame.midX, y: bar.maxY - 1)) == "app:3")
+            #expect(hit(CGPoint(x: frame.maxX + 0.5, y: frame.midY)) == "app:3")
+            #expect(hit(CGPoint(x: frame.midX, y: bar.maxY + 20)) == nil)
+            #expect(hit(CGPoint(x: bar.minX + 1, y: frame.midY)) == nil)
+        } else {
+            #expect(hit(CGPoint(x: bar.midX, y: frame.midY)) == "app:3")
+            #expect(hit(CGPoint(x: bar.minX + 1, y: frame.midY)) == "app:3")
+            #expect(hit(CGPoint(x: bar.midX, y: bar.maxY - 1)) == nil)
+        }
+    }
+}

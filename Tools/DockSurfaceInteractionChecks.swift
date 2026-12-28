@@ -93,9 +93,63 @@ struct DockSurfaceInteractionChecks {
         stackIcon.mouseUp(with: stack.event(.leftMouseUp, at: stackPoint))
         check(stack.openCount == 1 && !stack.surface.needsContinuousFrames, "文件夹入口展开也不能触发应用启动弹跳")
 
-        let fixtures = [stationary, fast, slow, fastArrival, cancelled, edge, stack]
+        // 往收纳栏里放文件：图标一个都不挪；App 拖到收纳栏上也不让位，拖到 App 之间仍让位。
+        let shelf = Fixture()
+        let shelfID = "module:shelf"
+        func plain(_ id: String, _ section: DockDisplaySection, drops: Bool = true) -> DockDisplayItem {
+            DockDisplayItem(id: id, name: id, icon: NSImage(size: NSSize(width: 128, height: 128)), isRunning: false, isGroup: false, section: section, acceptsFileDrops: drops)
+        }
+        let order = ["app:/fixture/A.app", "app:/fixture/B.app", shelfID, "module:clock", "system:trash"]
+        shelf.surface.update(items: order.map { plain($0, $0.hasPrefix("app:") ? .applications : .files, drops: $0 != "module:clock") },
+                             position: .bottom, metrics: .init(), appearance: .nativeDefaults)
+        for _ in 0..<60 { shelf.advance(at: CGPoint(x: 350, y: 400)) }
+        let restingFrames = Dictionary(uniqueKeysWithValues: order.map { ($0, shelf.icon($0).frame) })
+        func moved() -> CGFloat { order.map { abs(shelf.icon($0).frame.minX - restingFrames[$0]!.minX) }.max()! }
+        func hold(_ drag: FakeDrag, at point: CGPoint) -> CGFloat {
+            var most: CGFloat = 0
+            drag.draggingLocation = point
+            for _ in 0..<30 { _ = shelf.surface.draggingUpdated(drag); shelf.advance(at: point); most = max(most, moved()) }
+            return most
+        }
+        let onShelf = restingFrames[shelfID]!
+        let file = FakeDrag(URL(fileURLWithPath: "/fixture/说明.txt")), app = FakeDrag(URL(fileURLWithPath: "/fixture/C.app"))
+        for x in stride(from: onShelf.minX - 0.5, through: onShelf.maxX + 0.5, by: 4) {
+            check(hold(file, at: CGPoint(x: x, y: onShelf.midY)) < 0.1, "文件对着收纳栏时图标不该让位")
+        }
+        check(hold(file, at: CGPoint(x: onShelf.midX, y: onShelf.maxY + 4)) < 0.1, "从上方移进收纳栏也不该让位")
+        check(hold(file, at: CGPoint(x: restingFrames[order[1]]!.midX, y: onShelf.midY)) < 0.1, "文件对着 App 图标时不该让位")
+        check(hold(file, at: CGPoint(x: (restingFrames[order[1]]!.maxX + onShelf.minX) / 2, y: onShelf.midY)) < 0.1, "文件停在分隔线上不该让位")
+        check(shelf.hints.contains("松开添加到应用栏"), "不对着图标时要说明放下会怎样")
+        shelf.surface.draggingExited(file)
+        check(hold(app, at: CGPoint(x: onShelf.midX, y: onShelf.midY)) < 0.1, "App 对着收纳栏时也不该让位")
+        let between = CGPoint(x: restingFrames[order[1]]!.minX - 1, y: onShelf.midY)
+        check(hold(app, at: between) > 15, "App 拖到两个 App 之间仍要让出空位")
+        shelf.surface.draggingExited(app)
+
+        let fixtures = [stationary, fast, slow, fastArrival, cancelled, edge, stack, shelf]
         for fixture in fixtures { fixture.surface.cancelInteraction(); fixture.panel.orderOut(nil) }
-        print("通过：\(checks) 项自制 Dock 离屏鼠标事件检查。覆盖静止停留、运行状态刷新、真实单入口合并、快速划过不合并、慢速进入立即合并、Esc、边缘排序、单击与文件夹无弹跳。未操作运行中的产品、系统设置、真实布局或用户窗口。")
+        print("通过：\(checks) 项自制 Dock 离屏鼠标事件检查。覆盖静止停留、运行状态刷新、真实单入口合并、快速划过不合并、慢速进入立即合并、Esc、边缘排序、单击与文件夹无弹跳、放文件时不让位。未操作运行中的产品、系统设置、真实布局或用户窗口。")
+    }
+
+    /// 从别的 App 拖来的文件；剪贴板用自己的，不碰系统拖动剪贴板。
+    @MainActor
+    private final class FakeDrag: NSObject, NSDraggingInfo {
+        let draggingPasteboard = NSPasteboard.withUniqueName()
+        var draggingLocation = NSPoint.zero
+        init(_ url: URL) { super.init(); draggingPasteboard.clearContents(); draggingPasteboard.writeObjects([url as NSURL]) }
+        var draggingDestinationWindow: NSWindow? { nil }
+        var draggingSourceOperationMask: NSDragOperation { [.copy, .move, .link, .generic] }
+        var draggedImageLocation: NSPoint { draggingLocation }
+        nonisolated var draggedImage: NSImage? { nil }
+        var draggingSource: Any? { nil }
+        var draggingSequenceNumber: Int { 1 }
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        var draggingFormation: NSDraggingFormation = .default
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        func resetSpringLoading() {}
     }
 
     @MainActor

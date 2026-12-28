@@ -106,6 +106,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var tilingHelperSyncTask: Task<Void, Never>?
     private var lastTilingSyncSignature = ""
     private var syncedInputMethodBundles = Set<String>()
+    /// 语音条被推过、等着重启的输入法，和最近一次推的时刻；重启后就清掉。
+    private var lostInputMethods: [pid_t: TimeInterval] = [:]
+    private var lostInputMethodQueuedAt: TimeInterval = 0
+    private var inputMethodSyncedAt: [String: TimeInterval] = [:]
     /// 正在退出重开的分屏工具：重开完之前不再同步，它启动时也不当成用户新开的。
     private var relaunchingHelpers: Set<String> = []
     private lazy var missionControlMonitor = DockMissionControlMonitor(onStrayReveal: { [weak self] in self?.hideStrayDock(on: $0) }) { [weak self] active in
@@ -372,6 +376,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateWorkArea()
             workArea.start()
             floatingAvoidance.onWindowEvent = { [weak self] pids in self?.workArea.requestWindowUpdate(priorityPIDs: pids) }
+            floatingAvoidance.onInputBarLift = { [weak self] pid in self?.inputBarLifted(pid) }
             floatingAvoidance.startObserving()
             // 窗口让位和浮窗避让按需向子进程读取窗口列表，主程序退出时它跟着退出。
             WindowListFeed.shared.start()
@@ -742,6 +747,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if hasUnsyncedActiveIM {
             scheduleTilingHelperSync()
         }
+    }
+
+    /// 语音条要靠我们推，说话时它每换一次文字就压回底部一次，看着一直在闪；让输入法重启一次才能重新知道占位（12-27 实测）。
+    private func inputBarLifted(_ pid: pid_t) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let isNew = lostInputMethods.updateValue(now, forKey: pid) == nil
+        guard isNew || now - lostInputMethodQueuedAt >= 60 else { return }
+        lostInputMethodQueuedAt = now
+        if isNew, let app = NSRunningApplication(processIdentifier: pid), Self.isThirdPartyInputMethod(app) {
+            let held = app.launchDate.map { String(format: "，启动 %.0f 秒后", Date().timeIntervalSince($0)) } ?? ""
+            log?.record("输入法 \(app.localizedName ?? "") 丢了屏幕占位\(held)，空闲时重新同步")
+        }
+        scheduleTilingHelperSync()
     }
 
     /// 被动监听黄色最小化按钮按下、双击标题栏最小化与 ⌘M：不在主线程调辅助功能，也不拦截系统事件，
@@ -1346,9 +1364,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Carbon HIToolbox 的 TISSelectInputSource 让系统原生拉起新 IMKServer 并恢复用户原本选中的输入源。
             guard !areas.isEmpty else { return }
             let staleInputMethods = NSWorkspace.shared.runningApplications.filter { app in
-                guard Self.isThirdPartyInputMethod(app),
-                      let bid = app.bundleIdentifier, !self.syncedInputMethodBundles.contains(bid),
+                guard Self.isThirdPartyInputMethod(app), let bid = app.bundleIdentifier,
                       Self.firstSelectableInputSourceID(forBundleID: bid) != nil else { return false }
+                if self.lostInputMethods[app.processIdentifier] != nil { return true }
+                guard !self.syncedInputMethodBundles.contains(bid) else { return false }
                 guard let launched = app.launchDate else { return true }
                 return launched <= settledThreshold
             }
@@ -1357,11 +1376,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       let imSourceID = Self.firstSelectableInputSourceID(forBundleID: bid),
                       !Task.isCancelled, self.canAdjustHiddenDock, !self.relocatingHiddenDock else { continue }
                 var ready = false
-                for _ in 0..<120 {
+                // 丢了占位的不急：最多等 10 分钟，等到真正空下来。
+                for _ in 0..<(self.lostInputMethods[app.processIdentifier] == nil ? 120 : 2000) {
                     guard !Task.isCancelled, self.canAdjustHiddenDock, !self.relocatingHiddenDock, !app.isTerminated else { break }
                     let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) >= 2.5
                         && CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged) >= 2.5
-                    if NSEvent.pressedMouseButtons == 0, keyIdle {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let canRecover = self.lostInputMethods[app.processIdentifier].map { lifted in
+                        DockWorkAreaGeometry.canRecoverInputMethod(
+                            sinceKey: CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
+                            sinceLift: now - lifted, sinceSync: self.inputMethodSyncedAt[bid].map { now - $0 })
+                    } ?? true
+                    if NSEvent.pressedMouseButtons == 0, keyIdle, canRecover {
                         let pid = app.processIdentifier
                         let hasVisibleWindow = await Task.detached(priority: .utility) {
                             WindowListFeed.shared.windows().contains {
@@ -1441,6 +1467,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     _ = Self.selectKeyboardInputSource(id: savedSourceID)
                 }
                 self.syncedInputMethodBundles.insert(bid)
+                self.lostInputMethods.removeValue(forKey: pid)
+                self.inputMethodSyncedAt[bid] = ProcessInfo.processInfo.systemUptime
                 self.log?.record("已同步输入法 \(name) 的原生屏幕占位")
             }
         }

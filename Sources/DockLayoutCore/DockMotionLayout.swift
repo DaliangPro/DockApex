@@ -210,6 +210,25 @@ enum DockMotionLayout {
         orderedIDs.first { frames[$0]?.insetBy(dx: -expansion, dy: -expansion).contains(point) == true }
     }
 
+    /// 从外面拖来的东西对着哪个图标：沿栏方向各放宽半个间距，厚度方向整条玻璃都算。
+    static func columnHit(_ point: CGPoint, frames: [String: CGRect], orderedIDs: [String], bar: CGRect,
+                          position: DockPosition, gap: CGFloat) -> String? {
+        orderedIDs.first { id in
+            guard let frame = frames[id] else { return false }
+            let column = position == .bottom
+                ? CGRect(x: frame.minX, y: min(frame.minY, bar.minY), width: frame.width, height: max(frame.maxY, bar.maxY) - min(frame.minY, bar.minY)).insetBy(dx: -gap / 2, dy: 0)
+                : CGRect(x: min(frame.minX, bar.minX), y: frame.minY, width: max(frame.maxX, bar.maxX) - min(frame.minX, bar.minX), height: frame.height).insetBy(dx: 0, dy: -gap / 2)
+            return column.contains(point)
+        }
+    }
+
+    /// 拖着的图标该放在哪：跟着指针，但整个留在屏幕里。
+    static func dragImageOrigin(_ origin: CGPoint, size: CGSize, screen: CGRect?) -> CGPoint {
+        guard let screen, size.width <= screen.width, size.height <= screen.height else { return origin }
+        return CGPoint(x: min(max(origin.x, screen.minX), screen.maxX - size.width),
+                       y: min(max(origin.y, screen.minY), screen.maxY - size.height))
+    }
+
     static func insertionGap(point: CGPoint, items: [DockMotionItem], frames: [String: CGRect],
                              position: DockPosition, excluding source: String? = nil) -> Int {
         let axis = position == .bottom ? point.x : -point.y

@@ -10,6 +10,7 @@ import Darwin
 ///    前即通知预热守护子进程（DockSessionStopGuard）立即 SIGSTOP 冻结 Dock.app，使其全程保持 orderedIn = 0、y = -41。
 /// 3. 待 WindowManager 全屏 Exposé 画布退场后延时 65ms（让 WindowManager 发完最终的 controlValue = 0.0）再 SIGCONT 唤醒 Dock.app；
 ///    配合会话 v6 的 autohide-time-modifier = 0，Dock.app 在内存中瞬间合并状态至屏外并 0 帧收起，连续快滑亦无缝重冻结。
+/// 4. 三指下滑（当前 App 的所有窗口）的画布上屏太晚，系统 Dock 早就露出来了；所以听到竖滑开始就先冻结（DockSwipeHold）。
 @MainActor
 final class DockMissionControlMonitor {
     typealias Handler = @MainActor (_ active: Bool) -> Void
@@ -22,6 +23,7 @@ final class DockMissionControlMonitor {
     private var suppressedUntil: TimeInterval = 0
     private var gestureMonitors: [Any] = []
     private var workspaceObserver: NSObjectProtocol?
+    private var swipeListener: DockSwipeListener?
     private var activationCount = 0
     private(set) var isActive = false
 
@@ -35,6 +37,7 @@ final class DockMissionControlMonitor {
             "dockPaused": probe.dockPaused,
             "pauseCount": probe.pauseCount,
             "preShowPauseCount": probe.preShowPauseCount,
+            "swipePauseCount": probe.swipePauseCount,
             "dockShown": probe.dockShown,
             "strayReveals": probe.strayRevealCount
         ]
@@ -52,6 +55,9 @@ final class DockMissionControlMonitor {
         guard !started else { return }
         started = true
         installBurstMonitors()
+        let listener = DockSwipeListener { MissionControlDockProbe.shared.receiveSwipe(direction: $0, phase: $1) }
+        listener.start()
+        swipeListener = listener
         let dockPID = Self.currentDockPID()
         let wmPID = Self.currentWindowManagerPID()
         MissionControlDockProbe.shared.start(
@@ -73,6 +79,8 @@ final class DockMissionControlMonitor {
         started = false
         for monitor in gestureMonitors { NSEvent.removeMonitor(monitor) }
         gestureMonitors.removeAll()
+        swipeListener?.stop()
+        swipeListener = nil
         if let workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
             self.workspaceObserver = nil
@@ -185,6 +193,7 @@ private final class MissionControlDockProbe: @unchecked Sendable {
         var dockPaused: Bool
         var pauseCount: Int
         var preShowPauseCount: Int
+        var swipePauseCount = 0
         var dockShown = false
         var strayRevealCount = 0
     }
@@ -242,7 +251,11 @@ private final class MissionControlDockProbe: @unchecked Sendable {
     private var lastArmAttempt: TimeInterval = 0
     private var pauseCount = 0
     private var preShowPauseCount = 0
+    private var swipePauseCount = 0
     private var isPausedForExpose = false
+    private var swipeHold = DockSwipeHold()
+    /// 画布出来过、还没退场；只凭手势先冻结时，应用栏不当作进了调度中心。
+    private var hasSeenCanvas = false
     private var wmExposeEndedAt: TimeInterval?
     private var postResumeDockDrainUntil: TimeInterval = 0
     private var wasDockOrderedIn = false
@@ -296,6 +309,8 @@ private final class MissionControlDockProbe: @unchecked Sendable {
             self.connPIDCache.removeAll(keepingCapacity: true)
             self.lastOwnerVerifyAt = 0
             self.isPausedForExpose = false
+            self.swipeHold = DockSwipeHold()
+            self.hasSeenCanvas = false
             self.wmExposeEndedAt = nil
             self.postResumeDockDrainUntil = 0
             self.wasDockOrderedIn = false
@@ -377,6 +392,16 @@ private final class MissionControlDockProbe: @unchecked Sendable {
         }
     }
 
+    func receiveSwipe(direction: Int64, phase: Int64) {
+        queue.async {
+            guard self.running else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let wasHolding = self.swipeHold.isHolding(now: now)
+            self.swipeHold.receive(direction: direction, phase: phase, now: now)
+            if !wasHolding, self.swipeHold.isHolding(now: now) { self.pollOnce() }
+        }
+    }
+
     func triggerHighFrequencyBurst() {
         queue.async {
             guard self.running else { return }
@@ -419,6 +444,7 @@ private final class MissionControlDockProbe: @unchecked Sendable {
             postResumeDockDrainUntil = max(postResumeDockDrainUntil, now + 0.35)
         }
         isPausedForExpose = false
+        hasSeenCanvas = false
         wmExposeEndedAt = nil
     }
 
@@ -429,6 +455,7 @@ private final class MissionControlDockProbe: @unchecked Sendable {
             dockPaused: sessionGuard?.isPaused == true,
             pauseCount: pauseCount,
             preShowPauseCount: preShowPauseCount,
+            swipePauseCount: swipePauseCount,
             dockShown: wasDockOrderedIn,
             strayRevealCount: strayRevealCount
         )
@@ -478,17 +505,20 @@ private final class MissionControlDockProbe: @unchecked Sendable {
         }
 
         let wmExposeActive = snapshot.wmExposeActive
-        // 只认调度中心的画布。它多半比系统 Dock 先出现，偶尔晚约 10 毫秒，那时系统 Dock 还没开始滑（12-24 实测）。
-        // 系统 Dock 一上屏就冻结，会把自己露出来的它定在屏上 0.35 秒。
-        if !isPausedForExpose, pauseAllowed, wmExposeActive {
+        let isSwiping = swipeHold.isHolding(now: now)
+        // 只认调度中心的画布和三指竖滑。画布多半比系统 Dock 先出现，偶尔晚约 10 毫秒，那时系统 Dock 还没开始滑（12-24 实测）；
+        // 下滑的画布晚得多，靠手势先冻结。系统 Dock 一上屏就冻结，会把自己露出来的它定在屏上 0.35 秒。
+        if !isPausedForExpose, pauseAllowed, wmExposeActive || isSwiping {
             if sessionGuard?.pause(now: now) == true {
                 isPausedForExpose = true
                 wmExposeEndedAt = nil
                 pauseCount += 1
                 if !isShown { preShowPauseCount += 1 }
+                if !wmExposeActive { swipePauseCount += 1 }
                 syncDiagnostics()
             }
         }
+        if isPausedForExpose, wmExposeActive { hasSeenCanvas = true }
 
         if isPausedForExpose {
             sessionGuard?.keepAliveIfNeeded(now: now)
@@ -499,13 +529,16 @@ private final class MissionControlDockProbe: @unchecked Sendable {
                 wmExposeEndedAt = ended
                 // 等 WindowManager 退场收尾消息（controlValue = 0.0）完全投递后再唤醒 Dock.app，使其直接在屏外完成排空。
                 if now - ended >= 0.065 {
-                    resumeFromExpose(now: now)
-                    syncDiagnostics()
+                    hasSeenCanvas = false
+                    if !isSwiping {
+                        resumeFromExpose(now: now)
+                        syncDiagnostics()
+                    }
                 }
             }
         }
 
-        let isExpected = isPausedForExpose || wmExposeActive || !pauseAllowed || now < suppressedUntil || now < postResumeDockDrainUntil
+        let isExpected = isPausedForExpose || wmExposeActive || isSwiping || !pauseAllowed || now < suppressedUntil || now < postResumeDockDrainUntil
         if strayReveal.update(now: now, isShown: isShown, isExpected: isExpected), let strayHandler {
             strayRevealCount += 1
             syncDiagnostics()
@@ -513,7 +546,7 @@ private final class MissionControlDockProbe: @unchecked Sendable {
             DispatchQueue.main.async { strayHandler(bounds) }
         }
 
-        let effectiveActive = isPausedForExpose || wmExposeActive
+        let effectiveActive = wmExposeActive || (isPausedForExpose && hasSeenCanvas)
         let needsFast = isPausedForExpose || wmExposeActive || isShown || now < burstUntil
         if needsFast != isFastCadence {
             scheduleTimer(fast: needsFast)

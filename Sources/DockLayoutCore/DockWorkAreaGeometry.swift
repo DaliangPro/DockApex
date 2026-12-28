@@ -135,6 +135,11 @@ enum DockWorkAreaGeometry {
     /// 输入法窗口底部常带一圈透明阴影，最多这么高；伸进占位的只是它时不算盖住。
     static let inputBarShadow: CGFloat = 36
 
+    /// 丢了占位的输入法现在能不能重启：语音条刚收起、刚打过字时不打断，两次之间至少隔 5 分钟。
+    static func canRecoverInputMethod(sinceKey: TimeInterval, sinceLift: TimeInterval, sinceSync: TimeInterval?) -> Bool {
+        sinceKey >= 8 && sinceLift >= 8 && (sinceSync ?? .infinity) >= 300
+    }
+
     /// 输入法的语音条该挪到哪里：只认左右居中、伸进底部应用栏的。打字的候选框跟着光标走、状态图标在角上，都不动。
     /// 按占位厚度整体上移，和它自己拿到占位时摆的位置一样（向下的阴影仍留在占位里）。
     static func inputBarAdjustment(_ frame: CGRect, zones: [DockWorkAreaZone], allScreenFrames: [CGRect] = []) -> CGPoint? {
