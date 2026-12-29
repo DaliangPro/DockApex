@@ -86,6 +86,17 @@ final class DockGlassBackdropView: NSView {
         root.addSublayer(darkLayer)
         style = currentStyle
         applyStyle()
+        Self.live.add(self)
+    }
+
+    /// 正用着的玻璃：不透明度改了马上一起变。
+    private static let live = NSHashTable<DockGlassBackdropView>.weakObjects()
+    static func refreshFaces() { for view in live.allObjects { view.applyFace() } }
+
+    private func applyFace() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        backdropLayer.filters = (refraction.map { [$0.filter] } ?? []) + style.faceFilters()
+        CATransaction.commit()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -119,8 +130,8 @@ final class DockGlassBackdropView: NSView {
     private var scale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
 
     private func applyStyle() {
+        applyFace()
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        backdropLayer.filters = (refraction.map { [$0.filter] } ?? []) + style.faceFilters()
         if let toneLayer {
             toneLayer.filters = DockGlassStyle.blur(9) + style.frostToneFilters()
             // 底色画在柔焦层里面，跟着同一个圆角裁。
@@ -793,8 +804,19 @@ struct DockGlassStyle: Sendable {
         rimColor: 212, rimExponent: 4.5,
         darkStrength: 0.725, darkExponent: 5.75, darkCenter: -0.375, darkHalfWidth: 0.8125, normalSmoothing: 22)
 
+    /// 不透明度（0～0.8）：0 是对齐原生的样子。
+    @MainActor static var opacity: Double = 0 { didSet { if opacity != oldValue { DockGlassBackdropView.refreshFaces() } } }
+
+    /// 不透明度排在折射和色调之后，只往一种底色上混（浅色近白、深色近黑）：折射的位移、亮边和暗线都不动，只是后面的画面变淡。
     @MainActor func faceFilters() -> [NSObject] {
-        name == "dark" ? Self.darkFace() : Self.lightFace()
+        let face = name == "dark" ? Self.darkFace() : Self.lightFace()
+        let share = Float(Self.opacity), base: Float = (name == "dark" ? 40 : 244) / 255
+        guard share > 0, let mix = Self.filter("colorMatrix") else { return face }
+        var m = [Float](repeating: 0, count: 20)
+        for row in 0..<3 { m[row * 5 + row] = 1 - share; m[row * 5 + 4] = share * base }
+        m[18] = 1
+        mix.setValue(Self.matrixValue(m), forKey: "inputColorMatrix")
+        return face + [mix]
     }
 
     /// ⌥Tab 面板上只调亮度、不改色相：深色把 0.69（后面是白窗）收到约 0.48，浅色把 0.15（后面是黑窗）抬到约 0.39。

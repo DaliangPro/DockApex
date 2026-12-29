@@ -46,7 +46,19 @@ import Testing
         #expect(options.finderFolders == nil)
         options.finderFolders = ["/a"]
         #expect(try JSONDecoder().decode(ShelfOptions.self, from: JSONEncoder().encode(options)) == options)
+        options.appearance = .dark; options.glassOpacity = 35
+        #expect(try JSONDecoder().decode(ShelfOptions.self, from: JSONEncoder().encode(options)) == options)
         let old = Data(#"{"iconSize":37,"maximumIconSize":62,"magnification":true,"showRunningIndicators":true,"showRecentApplications":true,"animateLaunching":true}"#.utf8)
         #expect(try JSONDecoder().decode(ShelfOptions.self, from: old).finderFolders == nil)
+        let before = try JSONDecoder().decode(ShelfOptions.self, from: old)
+        #expect(before.appearance == nil && before.glassShare == 0)
+    }
+
+    @Test func 玻璃最多不透明到八成() {
+        var options = ShelfOptions()
+        for (saved, share) in [(-5.0, 0.0), (0, 0), (50, 0.5), (80, 0.8), (100, 0.8)] {
+            options.glassOpacity = saved
+            #expect(options.glassShare == share)
+        }
     }
 }

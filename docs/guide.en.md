@@ -74,7 +74,7 @@ Rest the pointer on a running app and thumbnails of its windows pop up, minimize
 - **Today**: the date plus your next two events, with a countdown from 30 minutes before and one click to join a Tencent Meeting, Feishu or Zoom call. The panel can also show reminders that are due today or overdue.
 - **External Disks**: appears only while a disk is connected; shows free space and ejects disks.
 - **Shortcuts**: one, two or four buttons that run your shortcuts.
-- **AI Usage**: how much of your Claude, Codex, Grok and Antigravity quota is used, updated every 15 minutes. Each tool's command line must be installed and signed in; Grok's number updates only when you use its command line.
+- **AI Usage**: how much of your Claude, Codex, Grok and Antigravity quota is used, updated every 15 minutes. Each one shows its most-used limit by default; to keep an eye on a particular one (5-hour, 7-day, or Gemini and Claude in Antigravity), open the panel and click its row, or choose it in Settings. Click the row again to go back to what was shown before. Each tool's command line must be installed and signed in; Grok's number updates only when you use its command line.
 - **Quick Controls**: shows keep awake, dark mode, desktop icons and lock screen at a glance. Click it to open the panel and switch them there; the panel adds Night Shift, the screen saver and how long to stay awake.
 - **Sound**: scroll over it to change the volume; the panel mutes and switches output and input devices.
 - **Weather**: current conditions, with hourly and daily forecasts in the panel. Up to 6 cities; swipe to switch between them. Updated every half hour.
@@ -104,6 +104,8 @@ Click the four-squares icon in the menu bar to open settings, undo a layout chan
 - Auto-hide: move the pointer to the screen edge to reveal it. The bar on a display also hides automatically while an app is full screen there
 - Show recent apps: up to 3; turn it off and unpinned apps disappear from the bar when they quit
 - Size and hover magnification: two sliders, and the bar follows while you drag. Size is how big icons normally are; Hover Magnification is how big an icon grows when the pointer rests on it. All the way left turns magnification off, and it also changes the Magnification setting in System Settings
+- Appearance (外观): follow the system, light or dark. With a fixed choice the bar, menus, panels, icons and widgets all switch together, while the settings window and the menu bar menu keep following the system
+- Glass (玻璃): drag to set how opaque the bar, menus and panels are. All the way left is fully clear and all the way right is about 80% opaque; the refraction at the edges stays the same (macOS 26 and later)
 - Open at login (登录时打开): start DockApex when you log in
 - Check for updates (检查更新): at the bottom of the General page. DockApex also checks at launch and once a day; when a new version is out you get a notification and a Download New Version (下载新版本) item in the menu. It only opens the download page and never installs anything by itself
 - Project page (项目主页): at the bottom of the General page, opens the project on GitHub. About DockApex (关于 DockApex) in the menu shows the same link along with the version and author

@@ -295,6 +295,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         },
         size: { [weak self] value, finished in self?.sizeChanged(value, finished: finished) },
         magnification: { [weak self] value, finished in self?.magnificationSliderChanged(value, finished: finished) },
+        glass: { [weak self] value, finished in self?.glassSliderChanged(value, finished: finished) },
         display: { [weak self] mode, uuid in self?.selectDisplay(mode: mode, uuid: uuid) },
         groups: { [weak self] in self?.updateGroups($0) },
         dissolve: { [weak self] in self?.dissolveGroup($0) },
@@ -654,7 +655,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 分组图标是按外观画好的位图，切换深浅色后重新取一次（通知早于外观生效，稍等再刷新）。
         runtimeObservers.append(DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.refreshBar() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                DockLook.syncSystemOwners()
+                self?.refreshBar()
+            }
         })
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
@@ -1497,6 +1501,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let store, !isEnding else { return }
         if hasEnteredDock && !nativeDock.isActive { quit(); return }
         let configuration = store.configuration
+        // 换深浅色要在取图标之前；小组件的位图等各视图都换好外观再重画。
+        if DockLook.apply(configuration.options) { DispatchQueue.main.async { [weak self] in self?.widgets.redrawAll() } }
         // 刚关掉提醒：正挂着的收起来。只在关掉的那一下做，关着时“测试”仍能弹。
         if hadAgentNotices != showsAgentNotices {
             hadAgentNotices = showsAgentNotices
@@ -2347,6 +2353,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.panel.hide(); self.apply(next, message: "应用栏位置已更新。")
             }, about: { AboutPanel.show() }, quit: { [weak self] in self?.quit() })
         menu.delegate = self
+        DockLook.followSystem(menu)
         return menu
     }
 
@@ -2513,6 +2520,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 系统 Dock 的大小留给对准最小化落点用，不写。
     private func sizeChanged(_ value: Double, finished: Bool) {
         applySlider(finished: finished, message: "Dock 大小改为 \(Int(value)) 点。") { options in options.iconSize = value }
+    }
+
+    /// 拖动中玻璃马上跟着变，不等应用栏刷新。
+    private func glassSliderChanged(_ value: Double, finished: Bool) {
+        applySlider(finished: finished, message: "玻璃不透明度改为 \(Int(value))%。") { options in options.glassOpacity = value > 0 ? value : nil }
+        DockLook.apply(store.configuration.options)
     }
 
     private func magnificationSliderChanged(_ value: Double, finished: Bool) {

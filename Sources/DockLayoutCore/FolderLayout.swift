@@ -73,6 +73,9 @@ struct ShelfFile: Codable, Equatable, Identifiable, Sendable {
 }
 
 /// 未设置的选项沿用首次启动时读取的本机 Dock 偏好。
+/// Dock 的深浅色：跟随系统，或固定一种。
+enum DockAppearanceChoice: String, Codable, CaseIterable, Sendable { case system, light, dark }
+
 struct ShelfOptions: Codable, Equatable, Sendable {
     var iconSize: Double = 37
     var maximumIconSize: Double = 62
@@ -89,6 +92,14 @@ struct ShelfOptions: Codable, Equatable, Sendable {
     var windowSwitcher: Bool?
     /// 右键访达时图标旁边放哪几个文件夹（路径）；nil 为桌面、文稿、下载，见 FinderFolders。
     var finderFolders: [String]?
+    /// 深浅色；nil 为跟随系统。
+    var appearance: DockAppearanceChoice?
+    /// 玻璃的不透明度，百分之几；nil 为 0，也就是全透明。
+    var glassOpacity: Double?
+    /// 最多到 80%：再高就看不出后面的画面和边缘的折射，不像玻璃了（用户 12-29 选定）。
+    static let maximumGlassOpacity: Double = 80
+    /// 混进多少底色，0～0.8。
+    var glassShare: Double { min(max(glassOpacity ?? 0, 0), Self.maximumGlassOpacity) / 100 }
 }
 
 
@@ -141,6 +152,10 @@ struct ShelfModule: Codable, Equatable, Identifiable, Sendable {
     var shortcutColors: [Int]?
     /// AI 用量栏上勾了哪几家（见 AIUsageChoice）；日期倒计时定住的那一个（id，nil 为最近的）；系统状态小组件显示什么："cpu"、"memory"；1.15 以前 nil 表示全部，读到时改成全局状态（见 normalize）。
     var display: String?
+    /// AI 用量各家选定看哪个额度：家名对 AIUsageWindow.id；没写的那家看用得最多的。
+    var usageWindows: [String: String]?
+    /// 在 AI 用量面板里点一行换了看哪几家时，记下点之前的样子，取消时照它还原；没换过为 nil。
+    var usageBefore: AIUsageBefore?
     /// 设备电量栏上不看的设备（名字）；新连上的默认都看。
     var hiddenDevices: [String]?
     /// 防休眠上次选的时长（分钟）；nil 为一直开着。

@@ -131,3 +131,79 @@ private let now = date("2026-12-24T03:00:00Z")
     #expect(AIUsageChoice.another(shown: [Set(all), [.claude]], among: all) == AIUsageChoice([.codex]))
     #expect(AIUsageChoice.another(shown: all.map { [$0] }, among: all) == AIUsageChoice([.claude]))
 }
+
+@Test func `选定了看哪个额度的那家只按它算，没选的照旧取用得最多的`() {
+    let gemini = AIUsageWindow(scope: "Gemini", minutes: 300, used: 0.09), claude = AIUsageWindow(scope: "Claude", minutes: 10080, used: 0.65)
+    let readings: [AIService: AIUsageReading] = [.antigravity: AIUsageReading(windows: [gemini, claude], date: now),
+                                                 .codex: AIUsageReading(windows: [AIUsageWindow(minutes: 10080, used: 0.3)], date: now)]
+    #expect(AIUsage.leading(readings, at: now)?.window == claude)
+    #expect(AIUsage.leading([.antigravity: readings[.antigravity]!], picked: ["antigravity": "Gemini:300"], at: now)?.window == gemini)
+    #expect(AIUsage.leading(readings, picked: ["antigravity": "Gemini:300"], at: now)?.service == .codex)
+    // 选定的没有了，不拿别的额度顶替。
+    #expect(AIUsage.leading([.antigravity: readings[.antigravity]!], picked: ["antigravity": "300"], at: now) == nil)
+}
+
+@Test func `额度的存法和写法对得上`() {
+    for window in [AIUsageWindow(minutes: 300, used: 0), AIUsageWindow(scope: "Gemini", minutes: 10080, used: 0), AIUsageWindow(scope: "a:b", minutes: 30, used: 0)] {
+        #expect(AIUsageWindow.title(id: window.id) == window.title)
+    }
+    #expect(AIUsageWindow(scope: "Gemini", minutes: 300, used: 0).title == "Gemini 5 小时" && AIUsageWindow(minutes: 10080, used: 0).title == "7 天")
+}
+
+@Test func `在面板里点一家的额度：并排时加上它，单看时换成它`() {
+    #expect(AIUsageChoice(nil).showing(.codex) == AIUsageChoice([.codex]))
+    #expect(AIUsageChoice([.claude]).showing(.codex) == AIUsageChoice([.codex]))
+    #expect(AIUsageChoice([.claude, .grok]).showing(.codex) == AIUsageChoice([.claude, .codex, .grok]))
+    #expect(AIUsageChoice().showing(.codex) == AIUsageChoice())
+}
+
+@Test func `旧布局没有选定的额度，新的存得下读得回`() throws {
+    let old = try JSONDecoder().decode(ShelfModule.self, from: Data(#"{"kind":"ai-usage","span":2,"uuid":"A35CB9DC-2EFA-4993-AFB4-6BAA3E665BCD"}"#.utf8))
+    #expect(old.usageWindows == nil)
+    var module = old; module.usageWindows = ["antigravity": "Gemini:300"]
+    #expect(try JSONDecoder().decode(ShelfModule.self, from: JSONEncoder().encode(module)) == module)
+}
+
+private func usage(_ display: String?, _ windows: [String: String]? = nil) -> ShelfModule {
+    var module = ShelfModule(kind: ShelfModule.aiUsage, span: 2, display: display); module.usageWindows = windows
+    return module
+}
+
+@Test(arguments: [nil, "top:claude,grok", "claude", "codex", "all", "claude,grok"] as [String?])
+func `点一行再点一下，回到点之前的样子`(display: String?) {
+    let original = usage(display, ["claude": "10080"])
+    var module = original; module.pinUsage("300", of: .codex)
+    #expect(module.usageWindows?["codex"] == "300" && AIUsageChoice(module.display).services.contains(.codex))
+    module.unpinUsage(of: .codex)
+    #expect(module.usageWindows == original.usageWindows && AIUsageChoice(module.display) == AIUsageChoice(display) && module.usageBefore == nil)
+}
+
+@Test func `连着点几家再取消，回到第一次点之前`() {
+    var module = usage(nil); let original = module
+    module.pinUsage("Gemini:300", of: .antigravity); module.pinUsage("300", of: .codex); module.pinUsage("10080", of: .codex)
+    #expect(AIUsageChoice(module.display) == AIUsageChoice([.codex]))
+    module.unpinUsage(of: .codex)
+    #expect(module == original)
+}
+
+@Test func `并排时取消一家，别的后加的那家不动`() {
+    var module = usage("claude,grok"); let original = module
+    module.pinUsage("300", of: .codex); module.pinUsage("Gemini:300", of: .antigravity)
+    module.unpinUsage(of: .codex)
+    #expect(AIUsageChoice(module.display) == AIUsageChoice([.claude, .grok, .antigravity]) && module.usageWindows == ["antigravity": "Gemini:300"])
+    module.unpinUsage(of: .antigravity)
+    #expect(module == original)
+}
+
+@Test func `点过之后在设置里明确选的，取消时不丢`() {
+    var module = usage(nil); module.pinUsage("300", of: .codex); module.setUsageWindow("10080", of: .claude); module.unpinUsage(of: .codex)
+    #expect(module.display == nil && module.usageWindows == ["claude": "10080"])
+    module = usage(nil); module.pinUsage("300", of: .codex); module.setUsageChoice(AIUsageChoice([.codex, .grok])); module.unpinUsage(of: .codex)
+    #expect(AIUsageChoice(module.display) == AIUsageChoice([.codex, .grok]) && module.usageWindows == nil)
+}
+
+@Test func `点之前的样子存得下读得回`() throws {
+    var module = usage(nil); module.pinUsage("300", of: .codex)
+    #expect(module.usageBefore != nil)
+    #expect(try JSONDecoder().decode(ShelfModule.self, from: JSONEncoder().encode(module)) == module)
+}

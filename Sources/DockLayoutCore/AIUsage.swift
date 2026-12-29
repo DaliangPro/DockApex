@@ -28,6 +28,18 @@ struct AIUsageWindow: Equatable, Sendable {
         let length = minutes >= 1440 ? "\(minutes / 1440)d" : minutes >= 60 ? "\(minutes / 60)h" : "\(minutes)m"
         return scope.map { "\($0) · \(length)" } ?? length
     }
+    /// 选定看这个额度时存的写法：“300”“Gemini:300”。
+    var id: String { (scope.map { $0 + ":" } ?? "") + "\(minutes)" }
+    /// “5 小时”“Gemini 7 天”。
+    var title: String {
+        let length = minutes >= 1440 ? "\(minutes / 1440) 天" : minutes >= 60 ? "\(minutes / 60) 小时" : "\(minutes) 分钟"
+        return scope.map { "\($0) \(length)" } ?? length
+    }
+    /// 选定的额度这家现在没给出时，照存下的写法说出是哪个。
+    static func title(id: String) -> String {
+        let parts = id.split(separator: ":"), minutes = parts.last.flatMap { Int($0) } ?? 0
+        return AIUsageWindow(scope: parts.count > 1 ? parts.dropLast().joined(separator: ":") : nil, minutes: minutes, used: 0).title
+    }
     var percent: Int { Int((used * 100).rounded()) }
 }
 
@@ -74,6 +86,10 @@ struct AIUsageChoice: Equatable, Sendable {
         guard !next.isEmpty else { return nil }
         return AIUsageChoice(next.count > 1 && next.count == options.count ? Set(AIService.allCases) : next, leadingOnly: leadingOnly)
     }
+    /// 在面板里点了这一家的某个额度：几家并排时加上它、别家不动，只看一家或只显示最多的时就换成只看它。
+    func showing(_ service: AIService) -> AIUsageChoice {
+        leadingOnly || services.count == 1 ? AIUsageChoice([service]) : AIUsageChoice(services.union([service]))
+    }
     /// 再放一个时看谁：先挑栏上还没有的那家，再挑没有单独放的，都有了就从第一家开始。
     static func another(shown: [Set<AIService>], among options: [AIService]) -> AIUsageChoice {
         let service = options.first { one in !shown.contains { $0.contains(one) } } ?? options.first { !shown.contains([$0]) } ?? options.first ?? .claude
@@ -81,13 +97,62 @@ struct AIUsageChoice: Equatable, Sendable {
     }
 }
 
+/// 在面板里点一行之前，栏上看哪几家、各家选定看哪个额度（同 ShelfModule 的 display、usageWindows）。
+struct AIUsageBefore: Codable, Equatable, Sendable {
+    var display: String?
+    var windows: [String: String]?
+}
+
+extension ShelfModule {
+    /// 选定一家看哪个额度，nil 为用得最多的；不改看哪几家。
+    mutating func setUsageWindow(_ window: String?, of service: AIService) {
+        func set(_ windows: inout [String: String]?) {
+            var next = windows ?? [:]; next[service.rawValue] = window
+            windows = next.isEmpty ? nil : next
+        }
+        set(&usageWindows)
+        // 取消固定时还原的是点之前的样子，这次选的也要算进去。
+        if usageBefore != nil { set(&usageBefore!.windows) }
+    }
+    /// 勾选看哪几家；这是明确选的，以前点行换过的不再还原。
+    mutating func setUsageChoice(_ choice: AIUsageChoice) { display = choice.stored; usageBefore = nil }
+
+    /// 在面板里点了一行：栏上就看它。连着点几行，记着的仍是第一次点之前的样子。
+    mutating func pinUsage(_ window: String, of service: AIService) {
+        let now = AIUsageChoice(display), next = now.showing(service)
+        if next != now {
+            if usageBefore == nil { usageBefore = AIUsageBefore(display: display, windows: usageWindows) }
+            display = next.stored
+            if next == AIUsageChoice(usageBefore?.display) { usageBefore = nil }
+        }
+        var windows = usageWindows ?? [:]; windows[service.rawValue] = window
+        usageWindows = windows
+    }
+    /// 再点一下取消：这一家不再固定，看哪几家回到点之前。
+    mutating func unpinUsage(of service: AIService) {
+        setUsageWindow(nil, of: service)
+        guard let before = usageBefore else { return }
+        let original = AIUsageChoice(before.display)
+        if original.leadingOnly || original.services.count == 1 {
+            // 点的时候是整个换成只看它的，整个换回来。
+            display = before.display; usageWindows = before.windows; usageBefore = nil
+        } else if !original.services.contains(service) {
+            // 几家并排时是把它加进来的，只去掉它，别家不动。
+            let rest = AIUsageChoice(AIUsageChoice(display).services.subtracting([service]))
+            display = rest.stored
+            if rest == original { usageBefore = nil }
+        }
+    }
+}
+
 enum AIUsage {
     /// 用到多少算快用完。
     static let hot = 0.85
 
-    /// 栏上显示哪一家：用得最多的那个窗口；一样多时取管得更久的。
-    static func leading(_ readings: [AIService: AIUsageReading], at now: Date) -> (service: AIService, window: AIUsageWindow)? {
+    /// 栏上显示哪一家：用得最多的那个窗口；一样多时取管得更久的。picked 是各家选定的额度（见 ShelfModule.usageWindows），选了的只看那一个。
+    static func leading(_ readings: [AIService: AIUsageReading], picked: [String: String] = [:], at now: Date) -> (service: AIService, window: AIUsageWindow)? {
         AIService.allCases.flatMap { service in (readings[service]?.current(at: now) ?? []).map { (service: service, window: $0) } }
+            .filter { picked[$0.service.rawValue].map { [id = $0.window.id] in $0 == id } ?? true }
             .reduce(nil) { best, next in
                 guard let best else { return next }
                 return (next.window.used, next.window.minutes) > (best.window.used, best.window.minutes) ? next : best

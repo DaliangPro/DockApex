@@ -260,7 +260,7 @@ struct SystemWidgetsChecks {
         var second: AIUsageWidget? = AIUsageWidget(module: ShelfModule(kind: ShelfModule.aiUsage, span: 1, display: "codex"), store: store)
         var secondRedrawn = 0; second!.onContentChange = { secondRedrawn += 1 }
         store.refresh(); spin(0.3)
-        check(asked.value == 4 && redrawn > 0 && secondRedrawn > 0 && second!.summary.hasPrefix("Codex 用了 41%"), "放两个只问一遍，两个都更新")
+        check(asked.value == 4 && redrawn > 0 && secondRedrawn > 0 && second!.summary.hasPrefix("Codex 5 小时用了 41%"), "放两个只问一遍，两个都更新")
         weak let gone = second; second = nil; store.refresh(); spin(0.3)
         check(gone == nil && asked.value == 8, "移除的那个放掉，剩下的照常更新")
 
@@ -272,12 +272,12 @@ struct SystemWidgetsChecks {
         func ticked() -> [String] { menu.items.filter { $0.state == .on }.map(\.title) }
         func pick(_ title: String) { check(grown.performKeepingOpen(item(title)), "点“\(title)”菜单不收") }
         check(menu.items.map(\.title) == ["刷新", "", "Claude", "Codex", "Grok", "Antigravity", "", "只显示用得最多的"], "右键列出四家")
-        check(ticked() == ["Claude", "Codex", "Grok", "Antigravity", "只显示用得最多的"] && widget.summary.hasPrefix("Grok 用了 88%"), "默认是四家里用得最多的")
-        pick("Grok"); check(widget.summary.hasPrefix("Claude 用了 63%") && widget.module.display == "top:claude,codex,antigravity", "去掉一家，在剩下的里挑最多的")
+        check(ticked() == ["Claude", "Codex", "Grok", "Antigravity", "只显示用得最多的"] && widget.summary.hasPrefix("Grok 5 小时用了 88%"), "默认是四家里用得最多的")
+        pick("Grok"); check(widget.summary.hasPrefix("Claude 5 小时用了 63%") && widget.module.display == "top:claude,codex,antigravity", "去掉一家，在剩下的里挑最多的")
         pick("只显示用得最多的"); pick("Antigravity")
         check(widget.face == .all([.init(service: .claude, percent: 63, remaining: "2小时"), .init(service: .codex, percent: 41, remaining: "2小时")]) && ticked() == ["Claude", "Codex"], "两家一起看，带多久恢复")
         check(messages.last == "AI 用量改为显示Claude、Codex。", "日志写明是哪几家")
-        pick("Claude"); check(widget.summary.hasPrefix("Codex 用了 41%") && !item("只显示用得最多的").isEnabled, "只看一家时没有“用得最多的”")
+        pick("Claude"); check(widget.summary.hasPrefix("Codex 5 小时用了 41%") && !item("只显示用得最多的").isEnabled, "只看一家时没有“用得最多的”")
         let count = messages.count; pick("Codex"); check(ticked() == ["Codex"] && messages.count == count, "最后一家去不掉")
         pick("Antigravity"); pick("Codex"); check(widget.face == .empty(.antigravity, "问不到"), "这家没有数字时写明问不到")
         for name in ["Claude", "Codex", "Grok"] { pick(name) }
@@ -291,6 +291,8 @@ struct SystemWidgetsChecks {
             check((bitmap?.colorAt(x: 40, y: 74)?.alphaComponent ?? 0) > 0.9 && (bitmap?.colorAt(x: 1, y: 1)?.alphaComponent ?? 1) < 0.02, "\(count) 家时画得出来")
         } } }
 
+        usageWindows(now)
+
         // 从设置或右键再放一个。
         let controller = DockWidgetController(), kind = DockWidgetController.kind(ShelfModule.aiUsage)!
         check(!kind.single && controller.newModule(kind).module.display == nil && controller.newModule(kind).beside == nil, "第一个看用得最多的")
@@ -301,6 +303,69 @@ struct SystemWidgetsChecks {
         controller.sync([first, next.module]); check(controller.newModule(kind).module.display == "grok", "第三个接着换一家")
         check((controller.widget(for: first.id) as? AIUsageWidget)?.summary != nil && AIUsageStore.shared === AIUsageStore.shared, "共用一份用量")
         controller.sync([])
+    }
+    /// 选定看哪个额度：面板里点一行、设置里选，以及选定的那个暂时没有数字。
+    static func usageWindows(_ now: Date) {
+        let given = FiveHours(now.addingTimeInterval(7200))
+        let store = AIUsageStore { service in
+            func window(_ scope: String?, _ minutes: Int, _ used: Double, _ reset: Date) -> AIUsageWindow { .init(scope: scope, minutes: minutes, used: used, resetsAt: reset) }
+            let week = now.addingTimeInterval(3 * 86400), (fiveHours, hasFiveHours) = given.value
+            switch service {
+            case .claude: return .reading(.init(plan: "Max", windows: [window(nil, 300, 0.12, fiveHours), window(nil, 10080, 0.4, week)], date: now))
+            case .codex: return .reading(.init(windows: (hasFiveHours ? [window(nil, 300, 0.2, fiveHours)] : []) + [window(nil, 10080, 0.3, week)], date: now))
+            case .grok: return .missing
+            case .antigravity: return .reading(.init(windows: [window("Gemini", 300, 0.09, fiveHours), window("Gemini", 10080, 0.08, week), window("Claude", 300, 0, week), window("Claude", 10080, 0.65, week)], date: now))
+            }
+        }
+        let widget = AIUsageWidget(module: ShelfModule(kind: ShelfModule.aiUsage, span: 2), store: store)
+        var messages: [String] = []
+        widget.onModuleChange = { [weak widget] module, message in messages.append(message); widget?.module = module }
+        store.refresh(); spin(0.3)
+        check(widget.summary.hasPrefix("Antigravity Claude 7 天用了 65%"), "没选时照旧是用得最多的，悬停写明是哪个额度")
+
+        let view = widget.makePanelContent(width: 308) as! AIUsagePanelView, height = view.fittingSize.height
+        let window = NSWindow(contentRect: CGRect(x: -20_000, y: -20_000, width: 308, height: height), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = NSView(); window.contentView?.addSubview(view)
+        view.place(in: CGRect(x: 0, y: 0, width: 308, height: height))
+        func press(_ service: AIService, _ id: String) {
+            let rect = view.rows.first { $0.service == service && $0.id == id }!.rect
+            view.mouseUp(with: NSEvent.mouseEvent(with: .leftMouseUp, location: view.convert(CGPoint(x: rect.midX, y: rect.midY), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+        func lit() -> [String] { view.content.sections.flatMap { section in section.rows.filter(\.isPicked).map { section.service.rawValue + " " + $0.id } } }
+        check(view.rows.count == 8 && lit().isEmpty, "八个额度都能点，没选时不铺底色")
+        press(.antigravity, "Gemini:300")
+        check(widget.face == .usage(.antigravity, percent: 9, remaining: "2小时") && lit() == ["antigravity Gemini:300"] && view.fittingSize.height == height, "点一行，栏上马上看它，面板不变高")
+        check(widget.choiceTitle == "Antigravity Gemini 5 小时" && messages.last == "AI 用量固定显示 Antigravity Gemini 5 小时额度。", "设置里和日志写明是哪个")
+        press(.codex, "300"); check(widget.face == .usage(.codex, percent: 20, remaining: "2小时") && lit() == ["codex 300"], "单看时点别家就换过去")
+        press(.codex, "300")
+        check(widget.summary.hasPrefix("Antigravity Claude 7 天用了 65%") && lit().isEmpty && widget.module.display == nil && widget.module.usageWindows == nil && widget.module.usageBefore == nil, "再点一下回到点之前：四家里用得最多的，中间点过的也不留")
+        // 并排时只换那一家的那一格，再点一下别家不动；点没勾的那家是加进来，再点一下去掉。
+        widget.setLeadingOnly(false); widget.toggle(.antigravity); press(.antigravity, "Gemini:300"); press(.claude, "300")
+        check(widget.choice.services.contains(.antigravity) && lit() == ["claude 300", "antigravity Gemini:300"], "点没勾的那家，并排加上它")
+        press(.claude, "300"); check(widget.choice.services.contains(.antigravity) && lit() == ["antigravity Gemini:300"], "取消一家，后加的那家还在")
+        press(.antigravity, "Gemini:300"); check(widget.face == .all([.init(service: .claude, percent: 40, remaining: "3天"), .init(service: .codex, percent: 30, remaining: "3天")]) && widget.module.usageBefore == nil, "取消后加的那家，回到原来两家")
+        widget.toggle(.antigravity); widget.pick("Gemini:300", of: .antigravity); press(.claude, "300")
+        check(widget.face == .all([.init(service: .claude, percent: 12), .init(service: .codex, percent: 30), .init(service: .antigravity, percent: 9)]) && lit() == ["claude 300", "antigravity Gemini:300"], "并排时各看各的额度")
+        // 设置里选不改勾了哪几家。
+        check(widget.windowOptions(.antigravity).map(\.title) == ["用得最多的", "Gemini 5 小时", "Gemini 7 天", "Claude 5 小时", "Claude 7 天"] && widget.windowOptions(.grok).isEmpty, "设置里列出这家全部额度")
+        widget.pick("300", of: .codex); widget.pick(nil, of: .claude); widget.setLeadingOnly(true)
+        check(widget.face == .usage(.claude, percent: 40, remaining: "3天"), "只显示最多的时，按各家选定的额度比")
+        press(.codex, "10080"); press(.codex, "300")
+        // 到了恢复时间、新数字还没来；以及这家不再给出它：都不拿别的额度顶替。
+        given.value.reset = now.addingTimeInterval(-60); store.refresh(); spin(0.3)
+        check(widget.face == .empty(.codex, "已恢复"), "过了恢复时间写已恢复")
+        given.value.isGiven = false; store.refresh(); spin(0.3)
+        check(widget.face == .empty(.codex, "没有这项") && widget.windowOptions(.codex).map(\.isOn) == [false, false, true], "没有这个额度时写明，设置里仍看得出选的是它")
+        window.close()
+    }
+    /// 假的 5 小时额度：什么时候恢复，Codex 还给不给。
+    private final class FiveHours: @unchecked Sendable {
+        private let lock = NSLock(); private var stored: (reset: Date, isGiven: Bool)
+        init(_ reset: Date) { stored = (reset, true) }
+        var value: (reset: Date, isGiven: Bool) {
+            get { lock.lock(); defer { lock.unlock() }; return stored }
+            set { lock.lock(); stored = newValue; lock.unlock() }
+        }
     }
     private final class Counter: @unchecked Sendable {
         private let lock = NSLock(); private var count = 0
@@ -627,7 +692,7 @@ struct SystemWidgetsChecks {
         conf.modules = []
         let widgets = DockWidgetController(); var settings: SettingsWindowController!
         func sync() { widgets.sync(conf.modules ?? []); settings.model.configuration = conf; settings.model.refreshStage() }
-        settings = SettingsWindowController(widgets: widgets, actions: .init(change: { _, _ in }, size: { _, _ in }, magnification: { _, _ in }, display: { _, _ in }, groups: { _ in }, dissolve: { _ in }, createGroup: { _ in nil },
+        settings = SettingsWindowController(widgets: widgets, actions: .init(change: { _, _ in }, size: { _, _ in }, magnification: { _, _ in }, glass: { _, _ in }, display: { _, _ in }, groups: { _ in }, dissolve: { _ in }, createGroup: { _ in nil },
             addWidget: { kind, span in
                 var (module, beside) = widgets.newModule(kind)
                 if let span { module.span = span }

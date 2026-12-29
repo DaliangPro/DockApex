@@ -198,7 +198,8 @@ private struct WidgetContentMenu: View {
             let options = usage.options, chosen = usage.choice.services
             WidgetCheckList(title: usage.choiceTitle, checks: options.map { service in
                 // 只剩这一家时去不掉。
-                .init(title: service.name, isOn: chosen.contains(service), isEnabled: chosen.intersection(options) != [service]) { usage.toggle(service) }
+                .init(title: service.name, isOn: chosen.contains(service), isEnabled: chosen.intersection(options) != [service],
+                      choices: usage.windowOptions(service).map { option in .init(title: option.title, isOn: option.isOn) { usage.pick(option.id, of: service) } }) { usage.toggle(service) }
             }, last: .init(title: "只显示用得最多的", isOn: usage.choice.leadingOnly, isEnabled: usage.canLeadOnly) { usage.setLeadingOnly(!usage.choice.leadingOnly) })
         } else if let batteries = widget as? BatteryWidget, batteries.devices.count > 1 {
             let visible = batteries.visible
@@ -250,7 +251,9 @@ private struct WidgetChoiceLabel: View {
 
 /// 能勾几个的：系统菜单勾一下就收起，所以点开的是弹出框，勾完点别处才收。
 struct WidgetCheckList: View {
-    struct Check { var title: String, isOn: Bool, isEnabled = true, toggle: () -> Void }
+    struct Choice { var title: String, isOn: Bool, pick: () -> Void }
+    /// choices 是这一项自己还能选看什么（AI 用量各家的额度），排在右边，没勾时选不了。
+    struct Check { var title: String, isOn: Bool, isEnabled = true, choices: [Choice] = [], toggle: () -> Void }
     let title: String
     let checks: [Check]
     var last: Check?
@@ -264,13 +267,26 @@ struct WidgetCheckList: View {
     }
 
     var list: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(checks, id: \.title) { row($0) }
+        // 右边带选项的行高一些，各行跟着一样高，间距才匀。
+        let tall = checks.contains { !$0.choices.isEmpty }
+        return VStack(alignment: .leading, spacing: tall ? 4 : 9) {
+            ForEach(checks, id: \.title) { row($0).frame(minHeight: tall ? 24 : nil) }
             if let last { row(last).padding(.top, 7) }
         }.padding(14)
     }
     private func row(_ check: Check) -> some View {
-        Toggle(check.title, isOn: Binding(get: { check.isOn }, set: { _ in check.toggle() })).toggleStyle(.checkbox).font(SettingsStyle.body).disabled(!check.isEnabled)
+        HStack(spacing: 18) {
+            Toggle(check.title, isOn: Binding(get: { check.isOn }, set: { _ in check.toggle() })).toggleStyle(.checkbox).font(SettingsStyle.body).disabled(!check.isEnabled)
+            if !check.choices.isEmpty {
+                Spacer(minLength: 0)
+                Menu {
+                    ForEach(check.choices, id: \.title) { choice in Toggle(choice.title, isOn: Binding(get: { choice.isOn }, set: { _ in choice.pick() })) }
+                } label: { WidgetChoiceLabel(title: check.choices.first(where: \.isOn)?.title ?? "") }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().disabled(!check.isOn)
+                    // 宽度固定：换了选项，弹出框不能跟着变宽、左右挪。
+                    .frame(width: 122, alignment: .trailing)
+            }
+        }
     }
 }
 
@@ -305,7 +321,8 @@ private struct ShortcutChoiceMenu: View {
 /// 不读用户的壁纸：壁纸常在别的 App 的数据目录里，去读会弹出访问其他 App 数据的询问。
 struct DockStage: View {
     @ObservedObject var model: SettingsModel
-    @Environment(\.colorScheme) private var scheme
+    /// 与真的 Dock 同一种深浅色，不跟设置窗口。
+    private var scheme: ColorScheme { DockLook.isDark ? .dark : .light }
     @State private var hovered: String?
     @Namespace private var space
     private static let size = CGSize(width: SettingsWindowController.size.width - SettingsSidebar.width - SettingsStyle.edge * 2, height: 108)
@@ -329,6 +346,7 @@ struct DockStage: View {
             .background(StageGlass(radius: 13.4 * unit))
         }
         .frame(width: Self.size.width, height: Self.size.height)
+        .environment(\.colorScheme, scheme)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .animation(.snappy(duration: 0.3), value: model.stage.map { "\($0.id)\($0.span)" })
         .animation(.snappy(duration: 0.24), value: model.selectedWidgetID)
@@ -398,6 +416,7 @@ private struct StageGlass: NSViewRepresentable {
         return effect
     }
     func updateNSView(_ view: NSView, context: Context) {
+        view.appearance = NSAppearance(named: DockLook.isDark ? .darkAqua : .aqua)
         if let glass = view as? DockGlassBackdropView { glass.cornerRadius = radius } else { view.layer?.cornerRadius = radius }
     }
 }

@@ -33,6 +33,7 @@ Requires Apple Silicon and macOS 14 or later. Free and open source. The interfac
 - Pinned apps and folders on the left, running and recent apps in the middle, and widgets, minimized windows, folder items and the Trash on the right.
 - On first launch your pinned apps, folders, icon size and magnification come along.
 - Menus and panels grow straight out of the Dock's glass as one piece (macOS 26 and later, with the bar at the bottom).
+- Follow the system's light or dark appearance, or keep the Dock in one of them. A slider in Settings sets how opaque the glass is (macOS 26 and later); the refraction at its edges stays the same.
 - Quit DockApex and the system Dock is back as it was.
 
 ## App folders

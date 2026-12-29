@@ -9,7 +9,10 @@ enum AboutPanel {
     /// 系统标准的“关于”窗口：图标、名称、版本，下面是作者和能点的仓库地址。
     static func show() {
         NSApp.activate(ignoringOtherApps: true)
+        let others = Set(NSApp.windows.map(ObjectIdentifier.init))
         NSApp.orderFrontStandardAboutPanel(options: options)
+        // 系统建的窗口拿不到引用，第一次打开时多出来的那扇就是。
+        for window in NSApp.windows where !others.contains(ObjectIdentifier(window)) { DockLook.followSystem(window) }
     }
     static var options: [NSApplication.AboutPanelOptionKey: Any] {
         let font = NSFont.systemFont(ofSize: 11)

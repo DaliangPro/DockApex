@@ -413,7 +413,8 @@ final class DockWidgetController {
         if widget.isShown { onRuntimeChange?([item(uuid, widget)]) }
     }
 
-    private func redrawAll() {
+    /// 深浅色换了：位图是按旧外观画的，全部重画。
+    func redrawAll() {
         rendered.removeAll()
         onRuntimeChange?(order.compactMap { uuid in hidden.contains(uuid) ? nil : widgets[uuid].map { item(uuid, $0) } })
     }

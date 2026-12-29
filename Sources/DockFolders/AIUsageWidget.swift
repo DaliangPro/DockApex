@@ -4,7 +4,12 @@ import AppKit
 /// 可以放几个、各看各的，用量只问一次。颜色跟产品走，只看一家时用到 85% 描一圈红边。
 @MainActor
 final class AIUsageWidget: DockWidget {
-    var module: ShelfModule { didSet { if module.display != oldValue.display { drawn = face } } }
+    var module: ShelfModule {
+        didSet {
+            guard module.display != oldValue.display || module.usageWindows != oldValue.usageWindows else { return }
+            drawn = face; panelView?.update(content)
+        }
+    }
     var onContentChange: (() -> Void)?
     var onModuleChange: ((ShelfModule, String) -> Void)?
     var onPanelContentChange: (() -> Void)?
@@ -34,6 +39,11 @@ final class AIUsageWidget: DockWidget {
 
     var choice: AIUsageChoice { AIUsageChoice(module.display) }
     var options: [AIService] { choice.options(store.services) }
+    /// 各家选定看的额度；没有的看用得最多的。
+    private var picked: [String: String] { module.usageWindows ?? [:] }
+    private func leading(_ services: [AIService], at now: Date) -> (service: AIService, window: AIUsageWindow)? {
+        AIUsage.leading(store.readings.filter { services.contains($0.key) }, picked: picked, at: now)
+    }
     /// 此刻栏上看得到的几家。
     var shown: Set<AIService> {
         switch face {
@@ -44,16 +54,41 @@ final class AIUsageWidget: DockWidget {
     }
     func choose(_ next: AIUsageChoice?) {
         guard let next, next != choice else { return }
-        var changed = module; changed.display = next.stored
+        var changed = module; changed.setUsageChoice(next)
         let names = AIService.allCases.filter(next.services.contains).map(\.name).joined(separator: "、")
         onModuleChange?(changed, "AI 用量改为显示\(names)\(next.leadingOnly ? "里用得最多的" : "")。")
     }
+    /// 这一家能选的额度，第一项（id 为 nil）是用得最多的；只有一个额度时没得选。
+    func windowOptions(_ service: AIService) -> [(id: String?, title: String, isOn: Bool)] {
+        let windows = store.readings[service]?.windows ?? [], current = picked[service.rawValue]
+        var options = windows.map { (id: Optional($0.id), title: $0.title, isOn: $0.id == current) }
+        // 选着的那个现在没给出也列着，不然看不出选的是谁。
+        if let current, !options.contains(where: \.isOn) { options.append((current, AIUsageWindow.title(id: current), true)) }
+        return options.count > 1 || current != nil ? [(nil, "用得最多的", current == nil)] + options : []
+    }
+    /// 选定这一家看哪个额度；nil 为用得最多的。
+    func pick(_ window: String?, of service: AIService) {
+        var changed = module; changed.setUsageWindow(window, of: service)
+        save(changed, "AI 用量里 \(service.name) 改为显示\(window.map { " " + AIUsageWindow.title(id: $0) + "额度" } ?? "用得最多的额度")。")
+    }
+    /// 点了面板里的一行：栏上就看它；再点一下取消，回到点之前的样子。
+    func tap(_ window: String, of service: AIService) {
+        var changed = module
+        let title = "\(service.name) \(AIUsageWindow.title(id: window))额度"
+        if isPicked(window, of: service) {
+            changed.unpinUsage(of: service); save(changed, "AI 用量不再固定显示 \(title)。")
+        } else {
+            changed.pinUsage(window, of: service); save(changed, "AI 用量固定显示 \(title)。")
+        }
+    }
+    private func isPicked(_ window: String, of service: AIService) -> Bool { picked[service.rawValue] == window && choice.services.contains(service) }
+    private func save(_ changed: ShelfModule, _ message: String) { if changed != module { onModuleChange?(changed, message) } }
     func toggle(_ service: AIService) { choose(choice.toggled(service, among: options)) }
     func setLeadingOnly(_ on: Bool) { choose(AIUsageChoice(choice.services, leadingOnly: on)) }
     /// 设置里弹出菜单上写的：现在看哪几家。
     var choiceTitle: String {
         let options = options, chosen = options.filter(choice.services.contains), all = chosen.count == options.count
-        if chosen.count == 1 { return chosen[0].name }
+        if chosen.count == 1 { return chosen[0].name + (picked[chosen[0].rawValue].map { " " + AIUsageWindow.title(id: $0) } ?? "") }
         if choice.leadingOnly { return all ? "用得最多的一家" : "\(chosen.count) 家里用得最多的" }
         return all ? "全部 \(chosen.count) 家" : chosen.map(\.name).joined(separator: "、")
     }
@@ -66,19 +101,22 @@ final class AIUsageWidget: DockWidget {
         guard store.updatedAt != nil else { return .empty(nil, "读取中") }
         let shown = store.services.filter(choice.services.contains)
         guard !shown.isEmpty else { return .empty(choice.services.count == 1 ? choice.services.first : nil, "问不到") }
-        func leading(_ services: [AIService]) -> (service: AIService, window: AIUsageWindow)? {
-            AIUsage.leading(store.readings.filter { services.contains($0.key) }, at: now)
-        }
         if shown.count > 1, !choice.leadingOnly {
             return .all(shown.map { service in
-                let window = leading([service])?.window
+                let window = leading([service], at: now)?.window
                 // 只有两家时才写得下多久恢复。
                 return .init(service: service, percent: window?.percent, remaining: shown.count == 2 ? window?.resetsAt.map { AIUsage.remaining(until: $0, from: now) } : nil)
             })
         }
-        guard let leading = leading(shown) else { return .empty(shown.first, "问不到") }
+        guard let leading = leading(shown, at: now) else { return .empty(shown.first, shown.count == 1 ? reason(shown[0]) : "问不到") }
         return .usage(leading.service, percent: leading.window.percent,
                       remaining: leading.window.resetsAt.map { AIUsage.remaining(until: $0, from: now) })
+    }
+
+    /// 只看一家时没有数字的原因：选定的额度到了恢复时间、新数字还没问来，或者这家不再给出它。
+    private func reason(_ service: AIService) -> String {
+        guard let window = picked[service.rawValue], let reading = store.readings[service] else { return "问不到" }
+        return reading.windows.contains { $0.id == window } ? "已恢复" : "没有这项"
     }
 
     private var content: AIUsagePanelView.Content {
@@ -88,7 +126,7 @@ final class AIUsageWidget: DockWidget {
             // 数字是一小时以前的才写明时间。
             let age = reading.flatMap { !windows.isEmpty && now.timeIntervalSince($0.date) > 3600 ? AIUsage.age(of: $0.date, at: now) : nil }
             return .init(service: service, plan: reading?.plan, age: age,
-                         rows: windows.map { .init(label: $0.label, remaining: $0.resetsAt.map { AIUsage.shortRemaining(until: $0, from: now) } ?? "", percent: $0.percent) },
+                         rows: windows.map { .init(id: $0.id, isPicked: isPicked($0.id, of: service), label: $0.label, remaining: $0.resetsAt.map { AIUsage.shortRemaining(until: $0, from: now) } ?? "", percent: $0.percent) },
                          problem: store.problems[service] ?? "用一次 \(service.name) 后显示")
         }, status: store.isRefreshing ? "正在更新…" : store.updatedAt.map { AIUsage.age(of: $0, at: now) + "更新" } ?? "",
                       empty: store.updatedAt == nil ? "读取中…" : "没找到 Claude、Codex、Grok 或 Antigravity 的命令行")
@@ -96,7 +134,7 @@ final class AIUsageWidget: DockWidget {
 
     var summary: String {
         switch face {
-        case .usage(let service, let percent, let remaining): "\(service.name) 用了 \(percent)%" + (remaining.map { "，\($0)后恢复" } ?? "")
+        case .usage(let service, let percent, let remaining): "\(service.name) \(leading([service], at: Date()).map { $0.window.title } ?? "")用了 \(percent)%" + (remaining.map { "，\($0)后恢复" } ?? "")
         case .all(let cells): "AI 用量：" + cells.map { "\($0.service.name) " + ($0.percent.map { "\($0)%" } ?? "问不到") }.joined(separator: "，")
         case .empty: "AI 用量"
         }
@@ -110,6 +148,7 @@ final class AIUsageWidget: DockWidget {
         let view = AIUsagePanelView(width: width)
         view.update(content)
         view.onRefresh = { [weak self] in self?.store.refresh() }
+        view.onPick = { [weak self] in self?.tap($1, of: $0) }
         view.onSettings = { [weak self] in self?.onSettingsRequest?() }
         panelView = view
         return view
@@ -363,18 +402,19 @@ enum AIUsageTile {
     }
 }
 
-/// 点开的面板：每家一节，每个窗口一行。尺寸照 ProNotch 的用量面板。
+/// 点开的面板：每家一节，每个窗口一行，点哪一行栏上就看哪一行，选定的铺淡蓝。尺寸照 ProNotch 的用量面板。
 @MainActor
 final class AIUsagePanelView: GlassCanvasView {
-    struct Row: Equatable { var label: String; var remaining: String; var percent: Int }
+    struct Row: Equatable { var id: String; var isPicked: Bool; var label: String; var remaining: String; var percent: Int }
     struct Section: Equatable { var service: AIService; var plan: String?; var age: String?; var rows: [Row]; var problem: String }
     struct Content: Equatable { var sections: [Section] = []; var status = ""; var empty = "" }
-    private enum Target { case refresh, settings }
+    private enum Target: Equatable { case refresh, settings, row(AIService, String) }
 
     private static let titleHeight: CGFloat = 26, sectionGap: CGFloat = 18, rowHeight: CGFloat = 16, rowGap: CGFloat = 10, cardInset: CGFloat = 10
     private static let footerGap: CGFloat = 10, footerHeight: CGFloat = 26
     var onRefresh: (() -> Void)?
     var onSettings: (() -> Void)?
+    var onPick: ((AIService, String) -> Void)?
     private(set) var content = Content()
     private var hovered: Target?
     private let width: CGFloat
@@ -401,8 +441,23 @@ final class AIUsagePanelView: GlassCanvasView {
     /// 底部一行贴近面板下沿，比四周的留白少 6 点。
     override var fittingSize: NSSize { NSSize(width: width, height: sectionsHeight + Self.footerGap + Self.footerHeight - 6) }
 
-    private func rect(_ target: Target) -> CGRect {
+    private func button(_ target: Target) -> CGRect {
         CGRect(x: width - (target == .settings ? 28 : 58), y: sectionsHeight + Self.footerGap, width: 28, height: Self.footerHeight)
+    }
+
+    private func card(_ section: Section, top: CGFloat) -> CGRect { CGRect(x: -2, y: top, width: width + 4, height: Self.cardHeight(section)) }
+    /// 一行能点的范围，上下相接；四周离卡片边一样宽。
+    private static func row(_ index: Int, in card: CGRect) -> CGRect {
+        let height = rowHeight + rowGap, edge = cardInset - rowGap / 2
+        return CGRect(x: card.minX + edge, y: card.minY + edge + CGFloat(index) * height, width: card.width - edge * 2, height: height)
+    }
+    /// 各行的范围，自上而下。
+    var rows: [(service: AIService, id: String, rect: CGRect)] {
+        var y: CGFloat = 0
+        return content.sections.flatMap { section in
+            let card = card(section, top: y + Self.titleHeight); y = card.maxY + Self.sectionGap
+            return section.rows.enumerated().map { (section.service, $1.id, Self.row($0, in: card)) }
+        }
     }
 
     override func updateTrackingAreas() {
@@ -412,7 +467,7 @@ final class AIUsagePanelView: GlassCanvasView {
     }
     private func target(_ event: NSEvent) -> Target? {
         let point = convert(event.locationInWindow, from: nil)
-        return [.refresh, .settings].first { rect($0).contains(point) }
+        return [.refresh, .settings].first { button($0).contains(point) } ?? rows.first { $0.rect.contains(point) }.map { .row($0.service, $0.id) }
     }
     override func mouseMoved(with event: NSEvent) { let now = target(event); if now != hovered { hovered = now; needsDisplay = true } }
     override func mouseExited(with event: NSEvent) { if hovered != nil { hovered = nil; needsDisplay = true } }
@@ -420,6 +475,7 @@ final class AIUsagePanelView: GlassCanvasView {
         switch target(event) {
         case .refresh: onRefresh?()
         case .settings: closeWidgetPanel(); onSettings?()
+        case .row(let service, let id): onPick?(service, id)
         case nil: break
         }
     }
@@ -429,8 +485,8 @@ final class AIUsagePanelView: GlassCanvasView {
         let dark = DockWidgetDrawing.isDark, secondary = GlassInk.secondary
         let small = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         /// 文字竖向居中在 middle；right 为真时 x 是右边。
-        @discardableResult func text(_ string: String, _ font: NSFont, _ color: NSColor = .labelColor, x: CGFloat, middle: CGFloat, right: Bool = false) -> CGFloat {
-            let attributes = GlassInk.attributes(font, color), size = (string as NSString).size(withAttributes: attributes)
+        @discardableResult func text(_ string: String, _ font: NSFont, _ color: NSColor = .labelColor, x: CGFloat, middle: CGFloat, right: Bool = false, onAccent: Bool = false) -> CGFloat {
+            let attributes = GlassInk.attributes(font, color, onAccent: onAccent), size = (string as NSString).size(withAttributes: attributes)
             (string as NSString).draw(at: CGPoint(x: right ? x - size.width : x, y: middle - size.height / 2), withAttributes: attributes)
             return size.width
         }
@@ -444,28 +500,32 @@ final class AIUsagePanelView: GlassCanvasView {
             if let plan = section.plan { text(plan, .systemFont(ofSize: 12.5), secondary, x: 22 + name + 7, middle: y + 9.5) }
             if let age = section.age { text(age, small, secondary, x: width, middle: y + 9.5, right: true) }
             y += Self.titleHeight
-            let card = CGRect(x: -2, y: y, width: width + 4, height: Self.cardHeight(section))
+            let card = card(section, top: y)
             NSColor.labelColor.withAlphaComponent(0.05).setFill()
             NSBezierPath(roundedRect: card, xRadius: 10, yRadius: 10).fill()
             if section.rows.isEmpty { text(section.problem, small, secondary, x: card.minX + 12, middle: card.midY) }
             for (index, row) in section.rows.enumerated() {
-                let middle = card.minY + Self.cardInset + Self.rowHeight / 2 + CGFloat(index) * (Self.rowHeight + Self.rowGap), right = card.maxX - 12
-                text(row.label, .systemFont(ofSize: 13), x: card.minX + 12, middle: middle)
+                let box = Self.row(index, in: card), middle = box.midY, right = card.maxX - 12, on = hovered == .row(section.service, row.id)
+                if on || row.isPicked {
+                    (on ? NSColor.controlAccentColor : WidgetPanelView.lit).setFill()
+                    NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).fill()
+                }
+                text(row.label, .systemFont(ofSize: 13, weight: row.isPicked ? .semibold : .regular), x: card.minX + 12, middle: middle, onAccent: on)
                 let hot = Double(row.percent) >= AIUsage.hot * 100
-                text("\(row.percent)%", .monospacedDigitSystemFont(ofSize: 13, weight: .medium), hot ? .systemRed : .labelColor, x: right, middle: middle, right: true)
+                text("\(row.percent)%", .monospacedDigitSystemFont(ofSize: 13, weight: .medium), hot ? .systemRed : .labelColor, x: right, middle: middle, right: true, onAccent: on)
                 let track = CGRect(x: right - 42 - 8 - 80, y: middle - 2.5, width: 80, height: 5)
-                NSColor.labelColor.withAlphaComponent(0.1).setFill()
+                (on ? NSColor.white.withAlphaComponent(0.3) : .labelColor.withAlphaComponent(0.1)).setFill()
                 NSBezierPath(roundedRect: track, xRadius: 2.5, yRadius: 2.5).fill()
                 let filled = CGRect(x: track.minX, y: track.minY, width: max(5, track.width * min(1, CGFloat(row.percent) / 100)), height: 5)
-                AIUsageTile.tint(section.service, dark: dark).setFill()
+                (on ? NSColor.white : AIUsageTile.tint(section.service, dark: dark)).setFill()
                 NSBezierPath(roundedRect: filled, xRadius: 2.5, yRadius: 2.5).fill()
-                text(row.remaining, small, secondary, x: track.minX - 8, middle: middle, right: true)
+                text(row.remaining, small, secondary, x: track.minX - 8, middle: middle, right: true, onAccent: on)
             }
             y = card.maxY + Self.sectionGap
         }
-        text(content.status, small, secondary, x: 0, middle: rect(.refresh).midY)
+        text(content.status, small, secondary, x: 0, middle: button(.refresh).midY)
         for (target, symbol) in [(Target.refresh, "arrow.clockwise"), (.settings, "gearshape")] {
-            let box = rect(target), on = hovered == target
+            let box = button(target), on = hovered == target
             if on { GlassInk.selectRow(box) }
             DockWidgetDrawing.symbol(symbol, pointSize: 13, color: on ? .white : secondary, center: CGPoint(x: box.midX, y: box.midY))
         }

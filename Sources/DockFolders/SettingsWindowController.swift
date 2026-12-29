@@ -17,6 +17,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         var change: (String, (inout ShelfConfiguration) -> Void) -> Void
         var size: (Double, Bool) -> Void
         var magnification: (Double, Bool) -> Void
+        /// 玻璃的不透明度，百分之几。
+        var glass: (Double, Bool) -> Void
         var display: (DockDisplayMode, String?) -> Void
         var groups: ([AppGroup]) -> Void
         var dissolve: (UUID) -> Void
@@ -71,6 +73,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.contentView = content
         window.setContentSize(Self.size)
         window.delegate = self
+        DockLook.followSystem(window)
         return window
     }
 
@@ -454,6 +457,23 @@ private struct DockSettingsPage: View {
             }
         }
         SettingsBox {
+            SettingsRow(title: "外观") {
+                Picker("外观", selection: Binding(get: { options.appearance ?? .system }, set: { value in
+                    model.actions.change("Dock 外观改为\(Self.name(value))。") {
+                        var next = $0.options ?? options; next.appearance = value == .system ? nil : value; $0.options = next
+                    }
+                })) {
+                    ForEach(DockAppearanceChoice.allCases, id: \.self) { Text(Self.name($0)).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            // 退回系统玻璃时调不了。
+            if DockGlassBackdropView.isPreferred {
+                SettingsRow(title: "玻璃") {
+                    slider(value: options.glassShare * 100, range: 0...ShelfOptions.maximumGlassOpacity, low: "透明", high: "不透明", label: "玻璃不透明度", change: model.actions.glass)
+                }
+            }
+        }
+        SettingsBox {
             SettingsRow(title: "位置") {
                 Picker("位置", selection: Binding(get: { model.configuration.position }, set: { value in
                     model.actions.change("应用栏位置已更新。") { $0.position = value }
@@ -526,8 +546,12 @@ private struct DockSettingsPage: View {
         Button("其他文件夹…") { if let path = model.pickFolder() { choose(path) } }
     }
 
-    private func slider(value: Double, range: ClosedRange<Double>, low: String, label: String, change: @escaping (Double, Bool) -> Void) -> some View {
-        SettingsSlider(value: value, range: range, low: low, label: label, change: change)
+    private static func name(_ choice: DockAppearanceChoice) -> String {
+        switch choice { case .system: "跟随系统"; case .light: "浅色"; case .dark: "深色" }
+    }
+
+    private func slider(value: Double, range: ClosedRange<Double>, low: String, high: String = "大", label: String, change: @escaping (Double, Bool) -> Void) -> some View {
+        SettingsSlider(value: value, range: range, low: low, high: high, label: label, change: change)
     }
 
     private func toggle(_ label: String, _ value: Bool, _ set: @escaping (Bool) -> Void) -> some View {
@@ -556,6 +580,7 @@ private struct SettingsSlider: View {
     let value: Double
     let range: ClosedRange<Double>
     let low: String
+    let high: String
     let label: String
     let change: (Double, Bool) -> Void
     @State private var dragged: Double?
@@ -569,7 +594,7 @@ private struct SettingsSlider: View {
                 change(last.rounded(), true); dragged = nil
             }
             .labelsHidden().accessibilityLabel(label)
-            Text("大").font(SettingsStyle.note).foregroundStyle(.secondary)
+            Text(high).font(SettingsStyle.note).foregroundStyle(.secondary)
         }.frame(width: 320)
     }
 }
